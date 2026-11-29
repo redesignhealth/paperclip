@@ -1,6 +1,6 @@
 {
-  "id": "a16c7bee-db36-49f0-998c-9ca03db430d1",
-  "prevId": "f26b5cda-b7fa-421b-912c-6edaf4513adf",
+  "id": "b8502531-eb38-4b05-988b-d59f3cfd08b9",
+  "prevId": "2e8d24aa-0cf0-474a-933e-cc31dc2dbc0d",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -16184,6 +16184,19 @@
           "notNull": true,
           "default": false
         },
+        "comms_board_wake_enabled": {
+          "name": "comms_board_wake_enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "default_environment_id": {
+          "name": "default_environment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "interaction_resolver_governance": {
           "name": "interaction_resolver_governance",
           "type": "jsonb",
@@ -16254,7 +16267,21 @@
           "with": {}
         }
       },
-      "foreignKeys": {},
+      "foreignKeys": {
+        "companies_default_environment_id_environments_id_fk": {
+          "name": "companies_default_environment_id_environments_id_fk",
+          "tableFrom": "companies",
+          "tableTo": "environments",
+          "columnsFrom": [
+            "default_environment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -34859,6 +34886,39 @@
           "method": "btree",
           "with": {}
         },
+        "heartbeat_runs_company_ctx_issue_created_id_idx": {
+          "name": "heartbeat_runs_company_ctx_issue_created_id_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"context_snapshot\" ->> 'issueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "heartbeat_runs_company_ctx_task_created_idx": {
           "name": "heartbeat_runs_company_ctx_task_created_idx",
           "columns": [
@@ -36235,6 +36295,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "new_agent_default_environment_id": {
+          "name": "new_agent_default_environment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "general": {
           "name": "general",
           "type": "jsonb",
@@ -36295,6 +36361,19 @@
           "tableTo": "environments",
           "columnsFrom": [
             "default_environment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "instance_settings_new_agent_default_environment_id_environments_id_fk": {
+          "name": "instance_settings_new_agent_default_environment_id_environments_id_fk",
+          "tableFrom": "instance_settings",
+          "tableTo": "environments",
+          "columnsFrom": [
+            "new_agent_default_environment_id"
           ],
           "columnsTo": [
             "id"

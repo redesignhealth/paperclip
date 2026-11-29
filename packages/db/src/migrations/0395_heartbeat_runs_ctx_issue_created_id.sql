@@ -1,0 +1,2 @@
+-- Serves the recovery sweep's "latest run for an issue" lookup (ORDER BY created_at DESC, id DESC LIMIT 1) as a single index probe. Built CONCURRENTLY so heartbeat_runs writes are not blocked during the build.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_company_ctx_issue_created_id_idx" ON "heartbeat_runs" USING btree ("company_id",("context_snapshot" ->> 'issueId'),"created_at" DESC NULLS LAST,"id" DESC NULLS LAST);

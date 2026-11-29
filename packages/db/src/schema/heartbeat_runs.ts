@@ -183,6 +183,14 @@ export const heartbeatRuns = pgTable(
       sql`(${table.contextSnapshot} ->> 'issueId')`,
       table.createdAt.desc(),
     ),
+    // Matches the recovery sweep's "latest run for issue" ORDER BY exactly
+    // (created_at desc, id desc) so the lookup is a single index probe.
+    companyCtxIssueCreatedIdIdx: index("heartbeat_runs_company_ctx_issue_created_id_idx").on(
+      table.companyId,
+      sql`(${table.contextSnapshot} ->> 'issueId')`,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
     companyCtxTaskCreatedIdx: index("heartbeat_runs_company_ctx_task_created_idx").on(
       table.companyId,
       sql`(${table.contextSnapshot} ->> 'taskId')`,
