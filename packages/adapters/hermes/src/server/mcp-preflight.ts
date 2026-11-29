@@ -2,7 +2,22 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { AdapterRuntimeMcpServer } from "@paperclipai/adapter-utils";
 
-export const HERMES_MCP_PREFLIGHT_TIMEOUT_MS = 10_000;
+/**
+ * Per-attempt budget. Paperclip's own tool servers share the API process, so a slow server
+ * (not a broken one) is the common cause of a timeout; 10s aborted hundreds of runs.
+ */
+export const HERMES_MCP_PREFLIGHT_TIMEOUT_MS = 30_000;
+/** A timed-out server is re-probed once with a fresh connection before it is declared failed. */
+const MAX_TIMEOUT_ATTEMPTS = 2;
+const MAX_PREFLIGHT_TIMEOUT_MS = 120_000;
+const PREFLIGHT_TIMEOUT_ENV = "PAPERCLIP_HERMES_MCP_PREFLIGHT_TIMEOUT_MS";
+
+/** Operator override via env; invalid values fall back to the default, large ones are capped. */
+export function resolveHermesMcpPreflightTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(env[PREFLIGHT_TIMEOUT_ENV]);
+  if (!Number.isFinite(parsed) || parsed <= 0) return HERMES_MCP_PREFLIGHT_TIMEOUT_MS;
+  return Math.min(Math.floor(parsed), MAX_PREFLIGHT_TIMEOUT_MS);
+}
 const MAX_TOOL_PAGES = 20;
 const MAX_LISTED_TOOLS = 2000;
 const MAX_REPORTED_TOOLS = 10;
@@ -118,7 +133,33 @@ function classifyFailure(
     : { serverKey, code: "list_failed", message: `MCP server '${serverKey}' failed tools/list${suffix}` };
 }
 
+type PreflightOneResult = {
+  failure?: HermesMcpPreflightFailure;
+  summary?: HermesMcpPreflightServerSummary;
+};
+
+/** Runs one attempt; if it times out, retries once (fresh client). Other failures are final. */
 async function preflightOne(
+  server: AdapterRuntimeMcpServer,
+  serverKey: string,
+  timeoutMs: number,
+): Promise<PreflightOneResult> {
+  let result = await preflightAttempt(server, serverKey, timeoutMs);
+  for (let attempt = 2; attempt <= MAX_TIMEOUT_ATTEMPTS && result.failure?.code === "timeout"; attempt++) {
+    result = await preflightAttempt(server, serverKey, timeoutMs);
+    if (result.failure?.code === "timeout") {
+      result = {
+        failure: {
+          ...result.failure,
+          message: `${result.failure.message} (${attempt} attempts of ${Math.round(timeoutMs / 1000)}s each)`,
+        },
+      };
+    }
+  }
+  return result;
+}
+
+async function preflightAttempt(
   server: AdapterRuntimeMcpServer,
   serverKey: string,
   timeoutMs: number,
@@ -217,7 +258,7 @@ export async function preflightHermesMcpServers(
   if (servers.length !== serverKeys.length) {
     throw new Error("MCP preflight requires one server key per runtime MCP server");
   }
-  const timeoutMs = options.timeoutMs ?? HERMES_MCP_PREFLIGHT_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? resolveHermesMcpPreflightTimeoutMs();
   const outcomes = await Promise.all(
     servers.map((server, i) => preflightOne(server, serverKeys[i]!, timeoutMs)),
   );
