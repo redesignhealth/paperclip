@@ -378,6 +378,7 @@ export function routineRoutes(
       if (req.actor.type !== "board" || !req.actor.userId || req.body.responsibleUserId !== req.actor.userId) {
         throw forbidden("Only a board user can set themselves as a routine's responsible user");
       }
+      await assertBoardCanAssignTasks(req, routine.companyId);
     }
     const statusWillActivate =
       req.body.status !== undefined &&
