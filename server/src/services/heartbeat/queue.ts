@@ -99,6 +99,7 @@ import {
   notFound,
 } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
@@ -219,6 +220,9 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   sandboxRunSlots?: SandboxRunSlotGate;
 }
 
+const OPEN_ROUTINE_EXECUTION_CONSTRAINT = "issues_open_routine_execution_uq";
+const ROUTINE_EXECUTION_SLOT_CONFLICT_CODE = "routine_execution_slot_conflict";
+const COMMENT_CONVERSATION_WAKE_REASONS = new Set(["issue_reopened_via_comment", "issue_commented"]);
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
 
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
@@ -1287,12 +1291,45 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     async function bindClaimedIssueExecution(tx: Db, ownsIssue: boolean, claimedRun: typeof heartbeatRuns.$inferSelect | null | undefined) {
       if (!claimedRun || !issueId || !ownsIssue) return;
-      await tx.update(issues).set({
+      const bindValues = {
         executionRunId: claimedRun.id,
         executionAgentNameKey: normalizeAgentNameKey(agent.name),
         executionLockedAt: claimedAt,
         updatedAt: claimedAt,
-      }).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+      };
+      const issueScope = and(eq(issues.id, issueId), eq(issues.companyId, run.companyId));
+      try {
+        // Savepoint: a unique violation would otherwise abort the whole claim transaction.
+        await tx.transaction(async (savepoint) => {
+          await savepoint.update(issues).set(bindValues).where(issueScope);
+        });
+      } catch (error) {
+        if (!isUniqueViolation(error, OPEN_ROUTINE_EXECUTION_CONSTRAINT)) throw error;
+        // Another execution issue of the same routine + fingerprint already holds the
+        // live-execution slot (issues_open_routine_execution_uq).
+        const wakeReason = readNonEmptyString(context.wakeReason);
+        if (!wakeReason || !COMMENT_CONVERSATION_WAKE_REASONS.has(wakeReason)) {
+          throw new HttpError(
+            409,
+            "Another execution of this routine is already in progress for this issue's fingerprint",
+            { code: ROUTINE_EXECUTION_SLOT_CONFLICT_CODE },
+          );
+        }
+        // A person commented on an older, finished execution that a comment reopened.
+        // It is a conversation, not a scheduled execution: detach it from the routine's
+        // live-execution slot (the scheduler keeps its protection because the live
+        // sibling still holds the slot) and bind the reply run.
+        const [current] = await tx.select({ originFingerprint: issues.originFingerprint })
+          .from(issues).where(issueScope);
+        await tx.update(issues).set({
+          ...bindValues,
+          originFingerprint: `${current?.originFingerprint ?? "default"}#conversation:${issueId}`,
+        }).where(issueScope);
+        logger.info(
+          { runId: claimedRun.id, issueId, wakeReason },
+          "claimQueuedRun: detached reopened routine execution issue from the routine's live-execution slot",
+        );
+      }
     }
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
     const queuedCommentIds = queuedCommentIdsFromRunContext(context);
@@ -1979,7 +2016,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // (an unverifiable interrupt receipt, a manual wake with no user). Those rows
   // do not change, so the claim fails the same way on every pass and restart.
   function isPermanentClaimRejection(err: unknown): err is HttpError {
-    return err instanceof HttpError && err.status === 403;
+    return err instanceof HttpError && (err.status === 403 || claimRejectionCode(err) === ROUTINE_EXECUTION_SLOT_CONFLICT_CODE);
+  }
+
+  function claimRejectionCode(err: HttpError): string | null {
+    const code = (err.details as { code?: unknown } | null | undefined)?.code;
+    return typeof code === "string" ? code : null;
   }
 
   // Other 4xx rejections can clear later (a responsible user gets assigned, a
@@ -2003,7 +2045,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         await cancelRunInternal(
           run.id,
           `Cancelled because the queued run cannot be claimed: ${err.message}`,
-          { errorCode: "queued_run_claim_rejected" },
+          { errorCode: claimRejectionCode(err) ?? "queued_run_claim_rejected" },
         );
       } catch (cancelErr) {
         logger.error(

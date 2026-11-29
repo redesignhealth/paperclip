@@ -8,6 +8,9 @@ import {
   createDb,
   heartbeatRuns,
   externalAgentHolds,
+  issues,
+  authUsers,
+  companyMemberships,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -259,5 +262,87 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
 
     expect(await runStatus(rejectedRunId)).toMatchObject({ status: "cancelled" });
     expect(await runStatus(healthyRunId)).toMatchObject({ status: "succeeded" });
+  });
+
+  describe("reopened routine execution issue (TECH-11278)", () => {
+    const FINGERPRINT = "routine-fp";
+
+    async function seedRoutineExecutions(companyId: string, agentId: string) {
+      const routineId = randomUUID();
+      const now = new Date();
+      await db.insert(authUsers).values({ id: "board-user", name: "Board User", email: `board-${companyId}@example.test`, createdAt: now, updatedAt: now })
+        .onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user", status: "active", membershipRole: "owner" });
+      const liveAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: liveAgentId, companyId, name: "Live Routine Agent", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      });
+      const liveRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: liveRunId, companyId, agentId: liveAgentId, invocationSource: "automation",
+        triggerDetail: "system", status: "running",
+      });
+      const liveIssueId = randomUUID();
+      const reopenedIssueId = randomUUID();
+      const base = { companyId, originKind: "routine_execution", originId: routineId, originFingerprint: FINGERPRINT };
+      await db.insert(issues).values({
+        ...base, id: liveIssueId, title: "Live execution", status: "in_progress",
+        assigneeAgentId: liveAgentId, executionRunId: liveRunId,
+      });
+      // Old finished execution that a comment reopened to todo (no execution lock).
+      await db.insert(issues).values({
+        ...base, id: reopenedIssueId, title: "Old execution", status: "todo", assigneeAgentId: agentId,
+      });
+      return { routineId, liveIssueId, reopenedIssueId, liveRunId, base };
+    }
+
+    async function queueWakeRun(companyId: string, agentId: string, issueId: string, wakeReason: string) {
+      const { runId } = await insertQueuedRun(companyId, agentId, {
+        reason: wakeReason,
+        requestedByActorType: "user",
+        requestedByActorId: "board-user",
+        payload: { manualUserWake: true, issueId },
+      }, new Date(Date.now() - 60_000));
+      await db.update(heartbeatRuns)
+        .set({ contextSnapshot: { issueId, wakeReason } })
+        .where(sql`${heartbeatRuns.id} = ${runId}`);
+      return runId;
+    }
+
+    it("claims a comment-reopened execution issue whose routine slot is held by a live sibling", async () => {
+      const { companyId, agentId } = await insertAgent();
+      const seeded = await seedRoutineExecutions(companyId, agentId);
+      const runId = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_reopened_via_comment");
+
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+
+      expect(await runStatus(runId)).toMatchObject({ status: "succeeded", errorCode: null });
+      const rows = await db.select().from(issues);
+      const reopened = rows.find((row) => row.id === seeded.reopenedIssueId)!;
+      const live = rows.find((row) => row.id === seeded.liveIssueId)!;
+      expect(reopened.originFingerprint).toBe(`${FINGERPRINT}#conversation:${seeded.reopenedIssueId}`);
+      expect(live).toMatchObject({ originFingerprint: FINGERPRINT, executionRunId: seeded.liveRunId, status: "in_progress" });
+
+      // The scheduler-side protection is unchanged: the live issue still holds the slot.
+      await expect(db.insert(issues).values({
+        ...seeded.base, title: "Duplicate scheduler execution", status: "todo", executionRunId: seeded.liveRunId,
+      })).rejects.toMatchObject({ cause: { constraint_name: "issues_open_routine_execution_uq" } });
+    });
+
+    it("cancels a non-comment claim that hits the routine slot instead of retrying forever", async () => {
+      const { companyId, agentId } = await insertAgent();
+      const seeded = await seedRoutineExecutions(companyId, agentId);
+      const runId = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_assigned");
+
+      await expect(heartbeat.resumeQueuedRuns()).resolves.toBeUndefined();
+
+      expect(await runStatus(runId)).toMatchObject({ status: "cancelled", errorCode: "routine_execution_slot_conflict" });
+      const [reopened] = await db.select().from(issues).where(sql`${issues.id} = ${seeded.reopenedIssueId}`);
+      expect(reopened.originFingerprint).toBe(FINGERPRINT);
+      await expect(heartbeat.resumeQueuedRuns()).resolves.toBeUndefined();
+      expect(await runStatus(runId)).toMatchObject({ status: "cancelled" });
+    });
   });
 });
