@@ -585,6 +585,29 @@ describe("routine routes", () => {
     );
   });
 
+  it("drops an echo of the unchanged responsible user instead of passing it to the service", async () => {
+    mockRoutineService.get.mockResolvedValue({ ...routine, responsibleUserId: "current-owner" });
+    mockRoutineService.update.mockResolvedValue({ id: routineId, companyId });
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app)
+      .patch(`/api/routines/${routineId}`)
+      .send({ title: "Renamed", responsibleUserId: "current-owner" });
+
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.update).toHaveBeenCalledWith(
+      routineId,
+      { title: "Renamed" },
+      expect.objectContaining({ userId: "board-user" }),
+    );
+  });
+
   it("requires tasks:assign permission to claim a routine as responsible user", async () => {
     const app = await createApp({
       type: "board",

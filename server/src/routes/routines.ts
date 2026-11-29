@@ -379,6 +379,9 @@ export function routineRoutes(
         throw forbidden("Only a board user can set themselves as a routine's responsible user");
       }
       await assertBoardCanAssignTasks(req, routine.companyId);
+    } else {
+      // An echo of the unchanged owner is a no-op; drop it so the service only ever sees claims authorized above.
+      delete req.body.responsibleUserId;
     }
     const statusWillActivate =
       req.body.status !== undefined &&
