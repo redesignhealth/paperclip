@@ -124,7 +124,7 @@ export interface DefaultMcpEntrySpec {
 }
 
 /**
- * Reviewed comms-board actions an agent may use (version 3). Deliberately excludes `comms_register`
+ * Reviewed comms-board actions an agent may use (version 4). Deliberately excludes `comms_register`
  * (identity fork hazard), the admin tools (`comms_admin_register`, `comms_deregister_agent`,
  * `comms_set_agent_shared`, `comms_admin_wake_target_set`, `comms_admin_wake_target_remove`), the `proposals_*` tools other than submit/get (version 2 adds `proposals_submit` and
  * `proposals_get` so an agent can propose an Arcana source and poll its outcome; both need `comms:proposals:write`),
@@ -132,12 +132,16 @@ export interface DefaultMcpEntrySpec {
  * Version 3 adds the five wake tools (TECH-9887) so an agent chooses what wakes it: `comms_wake_rules_list` and
  * `comms_wake_sessions_list` need `comms:read`; `comms_wake_rule_add`, `comms_wake_rule_update` and
  * `comms_wake_session_close` need `comms:write`. Both scopes are already on every agent token.
+ * Version 4 adds the agent-directory profile, search and lookup tools (TECH-8367).
  */
-export const COMMS_BOARD_REVIEWED_TOOLS_VERSION = 3;
+export const COMMS_BOARD_REVIEWED_TOOLS_VERSION = 4;
 export const COMMS_BOARD_REVIEWED_TOOLS: readonly string[] = Object.freeze([
   "comms_whoami",
   "comms_list_agents",
   "comms_lookup_agent_by_email",
+  "comms_get_agent_profile",
+  "comms_search_agents",
+  "comms_lookup_agent",
   "comms_list_conversations",
   "comms_get_conversation",
   "comms_inbox",
