@@ -166,7 +166,7 @@ import {
 } from "./tool-access-policy.js";
 import { toolDiscoveryScheduler, ToolDiscoveryBusyError } from "./tool-discovery-scheduler.js";
 import { managedConnectionsMissingInstall, managedInstallCheck } from "./default-mcp-install-gate.js";
-import { MAX_TOOL_TIMEOUT_MS, agentMayUseConnectionTool, agentReadCeilingForConnection, connectionHealthColumns, defaultToolTimeoutMs, grantHasPersonalOAuthAccessToken, isPersonalDefaultMcpInstance } from "./default-mcp-spec.js";
+import { DEFAULT_TOOL_TIMEOUT_MS, MAX_TOOL_TIMEOUT_MS, describeToolTimeout, agentMayUseConnectionTool, agentReadCeilingForConnection, connectionHealthColumns, defaultToolTimeoutMs, grantHasPersonalOAuthAccessToken, isPersonalDefaultMcpInstance } from "./default-mcp-spec.js";
 import { commitToolActionReview } from "./tool-action-review.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import {
@@ -207,7 +207,6 @@ import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.j
 
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_SESSION_TTL_MS = 60 * 60 * 1000;
-const DEFAULT_TOOL_TIMEOUT_MS = 10_000;
 
 // Derived rather than hand-written: keeps this in sync with whatever
 // `db.transaction`'s real callback parameter type is, instead of hardcoding
@@ -7714,7 +7713,7 @@ export function createToolGatewayService(
         if (mcpSession) forgetMcpHttpSession(mcpSession);
         throw new ToolGatewayHttpError(
           504,
-          "Remote MCP tool call timed out",
+          describeToolTimeout(entry.toolName, ms),
           "tool_timeout",
           {
             connectionId: connection.id,

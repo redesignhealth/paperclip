@@ -22,12 +22,20 @@ import {
   type StartupSpanContext,
 } from "./acpx-engine/startup-timing.js";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
+import { PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS } from "./sandbox-bridge-relay.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import type { RunProcessResult } from "./server-utils.js";
 
 const DEFAULT_BRIDGE_TOKEN_BYTES = 24;
 const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
-export const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 30_000;
+// One non-route bridge request (a Paperclip API or tool call) may run this long on the host before the host aborts it
+// (TECH-11275: was the 10 s iteration timeout). It is the Paperclip-served tool default, so the bridge never gives up
+// on a call before the tool gateway would.
+export const DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS = PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS;
+// Ordering, lowest first: request abort (30 s) < watchdog (40 s) < in-pod response deadline (45 s), so the caller gets
+// the host's terminal answer before the in-pod gateway gives up. The tool gateway and relay deadlines sit under the
+// request abort (tool 30 s, relay 35 s only on its own route lane).
+export const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 45_000;
 const MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_BRIDGE_STOP_TIMEOUT_MS = 2_000;
 const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
@@ -48,21 +56,22 @@ const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
 // never fails at the bridge before the server ever sees it.
 const BRIDGE_MULTIPART_FRAMING_HEADROOM_BYTES = 64 * 1024;
 const DEFAULT_BRIDGE_MAX_BODY_BYTES = 10 * 1024 * 1024 + BRIDGE_MULTIPART_FRAMING_HEADROOM_BYTES;
-// Per-iteration timeout for one poll-loop client call. A healthy control-plane
+// Per-iteration timeout for one poll-loop client call (list, read, write). A healthy control-plane
 // round trip finishes in well under one second, so 10s is far above a normal
 // iteration and never false-fires on a slow-but-live call. It is also well
-// under the in-sandbox 30s response deadline
+// under the in-sandbox response deadline
 // (PAPERCLIP_BRIDGE_RESPONSE_TIMEOUT_MS), so the host loop fails fast and writes
-// 503 responses before the in-sandbox client gives up. A silently unresponsive
+// 503 responses before the in-sandbox client gives up. It does not bound the
+// handler of one request; DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS does. A silently unresponsive
 // sandbox channel makes a client call hang with no reject; this timeout turns
 // that hang into a caught error, so the poll loop can back off and retry while
 // the watchdog below decides when to fail the queued requests.
 const DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS = 10_000;
 // Watchdog backstop for a hang that the per-iteration timeout does not catch
 // (for example many slow-but-under-timeout calls, or a stall outside the awaited
-// calls). It is larger than one iteration timeout, so a single slow iteration
-// never trips it, and it stays under the in-sandbox 30s response deadline.
-const DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS = 20_000;
+// calls). It is larger than the per-request timeout, so a single slow request
+// never trips it, and it stays under the in-sandbox 45s response deadline.
+const DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS = 40_000;
 // Grace period the recovery path gives an aborted in-flight handler to finalize
 // its own response. The recovery path aborts the handler, then waits this long.
 // A cooperating handler threads the abort signal into its work, rejects, and
@@ -70,7 +79,7 @@ const DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS = 20_000;
 // handler that ignores the signal and never settles does not write inside the
 // grace; the recovery path then writes a non-retryable 504 backstop, so the
 // request never strands with no response. The grace is well under the in-sandbox
-// 30s response deadline, so the backstop lands before the in-sandbox client
+// 45s response deadline, so the backstop lands before the in-sandbox client
 // gives up.
 const DEFAULT_BRIDGE_ABORTED_HANDLER_GRACE_MS = 5_000;
 // The recovery path retries the 504 backstop write this many times before it
@@ -78,11 +87,11 @@ const DEFAULT_BRIDGE_ABORTED_HANDLER_GRACE_MS = 5_000;
 // timeout, then does not strand the caller with no terminal response.
 const MAX_BACKSTOP_WRITE_ATTEMPTS = 3;
 // The delay between two 504 backstop write attempts. It is short, so all retries
-// finish well under the in-sandbox 30s response deadline.
+// finish well under the in-sandbox 45s response deadline.
 const BACKSTOP_WRITE_RETRY_MS = 50;
 // Backoff cap between poll-loop retries after a transient iteration failure.
 // The cap keeps a recovering loop probing often enough to resume before the
-// in-sandbox 30s response deadline strands queued callers, while the
+// in-sandbox 45s response deadline strands queued callers, while the
 // exponential ramp below it keeps a hard-down channel from burning an exec
 // call every poll interval.
 const MAX_TRANSIENT_ITERATION_BACKOFF_MS = 5_000;
@@ -163,8 +172,8 @@ export interface SandboxCallbackBridgeRouteRule {
 /**
  * A route that registers its own deadline and concurrency limit with the file
  * queue bridge. A route with no policy keeps today's behavior exactly: the
- * request runs on the single sequential lane under the 10 s per-request timeout
- * and the 20 s watchdog, and the in-pod gateway waits the global response
+ * request runs on the single sequential lane under the 30 s per-request timeout
+ * and the 40 s watchdog, and the in-pod gateway waits the global response
  * deadline. The policy list defaults to empty, so Pi and Claude are unchanged.
  *
  * `deadlineMs` is the in-pod response deadline for the route: how long the
@@ -201,8 +210,8 @@ export interface SandboxCallbackBridgeRouteTimings {
  * Derive the host-side budgets for a route from its in-pod response deadline.
  * Every host budget lands inside the deadline, in this order: the handler abort,
  * the forward budget, then the 504 backstop. So the caller always gets a
- * terminal response before the in-pod gateway gives up. For the 30 s default
- * this yields a 28 s abort, a 29 s forward budget and a 28.5 s backstop.
+ * terminal response before the in-pod gateway gives up. For the 45 s default
+ * this yields a 43 s abort, a 44 s forward budget and a 43.5 s backstop.
  */
 export function resolveSandboxCallbackBridgeRouteTimings(
   deadlineMs: number,
@@ -646,17 +655,27 @@ function normalizeTimeoutMs(value: number | null | undefined, fallback: number):
 }
 
 /**
+ * The error text for a bridge request the host gave up on. It names the Paperclip server as the party that did not
+ * answer in time (not the downstream tool), the request, and the limit. Exported for tests.
+ */
+export function describeBridgeRequestTimeout(requestLabel: string, timeoutMs: number): string {
+  return `Sandbox callback bridge ${requestLabel} timed out after ${timeoutMs}ms: the Paperclip server did not answer `
+    + "in time (the Paperclip API was too slow or overloaded; this is not a failure of the downstream tool, and the "
+    + "call may or may not have completed).";
+}
+
+/**
  * Race a promise against a timeout. On timeout the returned promise rejects with
  * a clear error. The helper clears the timer on every settle path, so it leaks
  * no `setTimeout`. The wrapped promise is not cancelable; when it never settles,
  * it keeps running in the background, but the caller already moved on through
  * the reject.
  */
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string, timeoutMessage?: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${timeoutMs}ms.`));
+      reject(new Error(timeoutMessage ?? `${label} timed out after ${timeoutMs}ms.`));
     }, timeoutMs);
   });
   return Promise.race([promise, timeout]).finally(() => {
@@ -1298,6 +1317,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // poll and one `processRequestFile`). On timeout the loop `catch` runs
   // `failPendingRequests`. Defaults to DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS.
   iterationTimeoutMs?: number | null;
+  // Host-side budget for the handler of one non-route request (a Paperclip API or
+  // tool call). Defaults to `iterationTimeoutMs` when that is given, else
+  // DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS (30 s).
+  requestTimeoutMs?: number | null;
   // Watchdog threshold. When the loop makes no successful iteration within this
   // time, the watchdog runs `failPendingRequests` and surfaces a run-level error
   // through `runtimeSpan`. Defaults to DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS.
@@ -1309,7 +1332,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // Routes that register their own deadline and concurrency limit. A request
   // that matches a policy runs off the sequential lane: it runs concurrently with
   // other routes, up to the policy's `maxConcurrent`, under its own deadline, and
-  // the 20 s watchdog and the 10 s per-request timeout leave it alone. Empty by
+  // the 40 s watchdog and the 30 s per-request timeout leave it alone. Empty by
   // default: the worker then behaves exactly as before.
   routePolicies?: readonly SandboxCallbackBridgeRoutePolicy[] | null;
   authorizeRequest?: (request: SandboxCallbackBridgeRequest) => string | null | Promise<string | null>;
@@ -1354,6 +1377,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
 }): Promise<SandboxCallbackBridgeWorkerHandle> {
   const pollIntervalMs = normalizeTimeoutMs(input.pollIntervalMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS);
   const iterationTimeoutMs = normalizeTimeoutMs(input.iterationTimeoutMs, DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS);
+  const requestTimeoutMs = normalizeTimeoutMs(
+    input.requestTimeoutMs ?? input.iterationTimeoutMs,
+    DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS,
+  );
   const watchdogTimeoutMs = normalizeTimeoutMs(input.watchdogTimeoutMs, DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS);
   const abortedHandlerGraceMs = normalizeTimeoutMs(
     input.abortedHandlerGraceMs,
@@ -1558,6 +1585,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
         requestTimer = undefined;
       }
     };
+    // What the timeout error calls this request: the file until the envelope is parsed, then method and path.
+    let requestLabel = `process request ${fileName}`;
     const armRequestTimer = (ms: number, onFire: () => void) => {
       clearRequestTimer();
       requestTimer = setTimeout(onFire, ms);
@@ -1566,9 +1595,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
     // The per-request timeout of a request on the sequential lane: the same
     // recovery the loop runs when its awaited request times out.
     const armSequentialTimer = () => {
-      armRequestTimer(iterationTimeoutMs, () => {
+      armRequestTimer(requestTimeoutMs, () => {
         void recoverFromRequestFailure(new Error(
-          `Sandbox callback bridge process request ${fileName} timed out after ${iterationTimeoutMs}ms.`,
+          describeBridgeRequestTimeout(requestLabel, requestTimeoutMs),
         ));
         // The loop used to move on at the timeout. Free the sequential lane so
         // the next request does not wait behind a handler that never settles.
@@ -1704,6 +1733,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         if (Buffer.byteLength(raw) > maxEnvelopeBytes) throw new Error("Bridge envelope too large");
         request = JSON.parse(raw) as SandboxCallbackBridgeRequest;
         decodeSandboxBridgeBody(request, maxBodyBytes);
+        requestLabel = `${request.method} ${request.path}`;
       } catch {
         const requestId = fileName.replace(/\.json$/i, "") || randomUUID();
         await finalize({
@@ -2407,8 +2437,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
                 : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
                     processRequestFile(fileName, inlineBody),
                   ),
-              iterationTimeoutMs,
+              requestTimeoutMs,
               `Sandbox callback bridge process request ${fileName}`,
+              describeBridgeRequestTimeout(`process request ${fileName}`, requestTimeoutMs),
             );
             lastSuccessfulIterationAt = Date.now();
           } catch (error) {

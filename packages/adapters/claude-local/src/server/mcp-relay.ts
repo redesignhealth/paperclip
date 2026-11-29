@@ -1,5 +1,10 @@
 import type { AdapterRuntimeMcpServer } from "@paperclipai/adapter-utils";
-import { sandboxBridgeMcpRelayPath, sanitizeMcpServerKey } from "@paperclipai/adapter-utils/sandbox-bridge-relay";
+import {
+  PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS,
+  PAPERCLIP_TOOL_MAX_TIMEOUT_MS,
+  sandboxBridgeMcpRelayPath,
+  sanitizeMcpServerKey,
+} from "@paperclipai/adapter-utils/sandbox-bridge-relay";
 
 // TECH-11041: in a sandbox pod the Paperclip server is not reachable, so Claude's runtime MCP servers go through the
 // bridge relay, as they do for pi_local (pi-local/src/server/mcp-config.ts). Every server points at a bridge relay
@@ -8,9 +13,9 @@ import { sandboxBridgeMcpRelayPath, sanitizeMcpServerKey } from "@paperclipai/ad
 // from its own process env, and the bridge env (PAPERCLIP_API_URL, PAPERCLIP_API_KEY) is only known once the bridge has
 // started, after the config is staged, so the file holds placeholders only.
 
-export const CLAUDE_MCP_DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
+export const CLAUDE_MCP_DEFAULT_REQUEST_TIMEOUT_MS = PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS;
 /** A relayed call that runs past about 65 s fails in a pod, so a client timeout is capped below that. */
-export const CLAUDE_MCP_MAX_TOOL_TIMEOUT_MS = 60_000;
+export const CLAUDE_MCP_MAX_TOOL_TIMEOUT_MS = PAPERCLIP_TOOL_MAX_TIMEOUT_MS;
 export const CLAUDE_MCP_RELAY_DEADLINE_MARGIN_MS = 5_000;
 
 export interface ClaudeMcpRelayServer {

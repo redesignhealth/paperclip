@@ -516,7 +516,7 @@ describe("Hermes execute on a sandbox target (TECH-8174)", () => {
     expect(routes.map((r) => r.path)).toEqual(["/paperclip-relay/mcp/gateway", "/paperclip-relay/mcp/paperclip_projects"]);
     // The host holds the credentials and the per-route deadlines; the gateway tool ceiling plus margin, else the default.
     expect(routes.map((r) => r.token)).toEqual([MCP_TOKEN, RUN_JWT]);
-    expect(routes.map((r) => r.deadlineMs)).toEqual([65_000, 30_000]);
+    expect(routes.map((r) => r.deadlineMs)).toEqual([65_000, 35_000]);
     const shipped = JSON.stringify(h.shipped);
     expect(shipped).toContain("${PAPERCLIP_API_URL}/paperclip-relay/mcp/gateway");
     expect(shipped).toContain("Bearer ${PAPERCLIP_API_KEY}");

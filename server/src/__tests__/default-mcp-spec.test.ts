@@ -25,6 +25,8 @@ import {
   VOICE_APPLY_TOOL_TIMEOUT_MS,
   DECISIONS_GRID_TOOL_TIMEOUT_MS,
   MAX_TOOL_TIMEOUT_MS,
+  DEFAULT_TOOL_TIMEOUT_MS,
+  describeToolTimeout,
   defaultToolTimeoutMs,
   ARGUS_REVIEW_REVIEWED_TOOLS,
   ARGUS_REVIEW_REVIEWED_TOOLS_VERSION,
@@ -543,6 +545,28 @@ describe("argus-review spec (TECH-7792)", () => {
     for (const tool of entry.reviewedTools!.allow) expect(personal.readCeiling).toContain(tool);
     // The credential-minting verb stays out of the shared-token entry.
     expect(entry.reviewedTools!.allow).not.toContain("argus_get_proxy_token");
+  });
+});
+
+describe("gateway tool timeout default and cap (TECH-11275)", () => {
+  it("defaults to 30 s and still caps at 60 s", () => {
+    expect(DEFAULT_TOOL_TIMEOUT_MS).toBe(30_000);
+    expect(MAX_TOOL_TIMEOUT_MS).toBe(60_000);
+  });
+
+  it("keeps an explicit per-tool timeout, clamped to the 60 s cap, over the default", () => {
+    const spec = [{ ...DEFAULT_MCP_SPEC[0]!, connectionName: "c", toolTimeoutMs: { fast: 5_000, huge: 600_000 } }];
+    expect(defaultToolTimeoutMs("c", "fast", spec)).toBe(5_000);
+    expect(defaultToolTimeoutMs("c", "huge", spec)).toBe(MAX_TOOL_TIMEOUT_MS);
+    expect(defaultToolTimeoutMs("c", "unlisted", spec)).toBeUndefined();
+  });
+
+  it("words a timeout as the Paperclip server not answering, naming the tool and the limit", () => {
+    const message = describeToolTimeout("slack_channels", DEFAULT_TOOL_TIMEOUT_MS);
+    expect(message).toContain("The Paperclip server did not answer");
+    expect(message).toContain('"slack_channels"');
+    expect(message).toContain("30000ms");
+    expect(message).toContain("does not mean the tool's own service failed");
   });
 });
 

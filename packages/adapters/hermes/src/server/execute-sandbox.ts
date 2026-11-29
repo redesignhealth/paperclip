@@ -54,6 +54,7 @@ import {
   resolveEffectiveMemoryHardeningFlags,
   type MemoryHardeningFlags,
 } from "@paperclipai/adapter-utils/server-utils";
+import { PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS } from "@paperclipai/adapter-utils/sandbox-bridge-relay";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 
 import { DEFAULT_GRACE_SEC, DEFAULT_TIMEOUT_SEC } from "../shared/constants.js";
@@ -117,7 +118,7 @@ export const HERMES_SANDBOX_PROVIDERS: readonly string[] = ["kubernetes"];
 
 
 // A relay gives up only after the server's own tool timeout, so the tool's clean timeout error wins the race.
-const HERMES_MCP_RELAY_DEFAULT_TOOL_TIMEOUT_MS = 25_000;
+const HERMES_MCP_RELAY_DEFAULT_TOOL_TIMEOUT_MS = PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS;
 const HERMES_MCP_RELAY_DEADLINE_MARGIN_MS = 5_000;
 export const HERMES_SANDBOX_SSH_UNSUPPORTED_MESSAGE =
   "Refusing to start: Hermes runs in sandbox environments only, not over SSH. Select a sandbox or the local environment for this agent.";

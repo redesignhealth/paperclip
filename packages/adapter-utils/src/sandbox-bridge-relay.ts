@@ -13,6 +13,15 @@ import type { SandboxCallbackBridgeRoutePolicy, SandboxCallbackBridgeRouteRule }
 export const SANDBOX_BRIDGE_RELAY_PATH_PREFIX = "/paperclip-relay/";
 
 /**
+ * How long one call to a Paperclip-served tool may run when the caller sets no budget (TECH-11275). The tool gateway's
+ * default, the adapters' MCP client request timeout and every bridge deadline below are derived from it, so one layer
+ * cannot undercut another. A per-tool explicit timeout still wins over it, up to {@link PAPERCLIP_TOOL_MAX_TIMEOUT_MS}.
+ */
+export const PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS = 30_000;
+/** Hard ceiling for any per-call or per-tool timeout on a Paperclip-served tool. */
+export const PAPERCLIP_TOOL_MAX_TIMEOUT_MS = 60_000;
+
+/**
  * A stable, unique, lowercase key for one runtime MCP server (used in relay paths and client configs).
  * Collisions get a connection-id suffix, then a counter. `usedKeys` is updated.
  */

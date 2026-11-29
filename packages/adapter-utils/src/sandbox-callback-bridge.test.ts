@@ -9,6 +9,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { getActiveStepContext, measureStartupStep } from "./acpx-engine/startup-timing.js";
 import { prepareCommandManagedRuntime } from "./command-managed-runtime.js";
 import {
+  DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS,
+  DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS,
+  describeBridgeRequestTimeout,
   authorizeSandboxCallbackBridgeRequestWithRoutes,
   createCommandManagedSandboxCallbackBridgeQueueClient,
   createFileSystemSandboxCallbackBridgeQueueClient,
@@ -2111,6 +2114,54 @@ describe("sandbox callback bridge", () => {
     expect(workerErrors[0]).toContain("timed out");
 
     await worker.stop({ drainTimeoutMs: 10 });
+  });
+
+  it("orders the default request timeout under the in-pod response deadline (TECH-11275)", () => {
+    expect(DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS).toBe(30_000);
+    expect(DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS).toBeGreaterThan(DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS);
+  });
+
+  it("words a request timeout as the Paperclip server not answering, with the request and the limit", () => {
+    const message = describeBridgeRequestTimeout("GET /api/agents/me", 30_000);
+    expect(message).toContain("the Paperclip server did not answer");
+    expect(message).toContain("GET /api/agents/me");
+    expect(message).toContain("30000ms");
+    expect(message).toContain("not a failure of the downstream tool");
+  });
+
+  it("gives a stalled request 30 s by default before the host times it out, not 10 s", async () => {
+    vi.useFakeTimers();
+    const queueDir = "/virtual-bridge/queue";
+    const directories = sandboxCallbackBridgeDirectories(queueDir);
+    const requestPath = path.posix.join(directories.requestsDir, "req-slow.json");
+    const requestBodies = new Map<string, string>([[requestPath, bridgeRequestJson("req-slow")]]);
+    const client: SandboxCallbackBridgeQueueClient = {
+      ...virtualQueueReadClient(directories, requestBodies),
+      writeResponseFile: async () => ({ wrote: true }),
+      rename: async () => {},
+      remove: async (remotePath) => {
+        requestBodies.delete(remotePath);
+      },
+    };
+    const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
+    const worker = await startSandboxCallbackBridgeWorker({
+      client,
+      queueDir,
+      runtimeSpan,
+      authorizeRequest: async () => null,
+      handleRequest: () => new Promise<{ status: number; body?: string }>(() => {}),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(workerErrors).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(workerErrors).toHaveLength(1);
+      expect(workerErrors[0]).toContain("timed out after 30000ms");
+      expect(workerErrors[0]).toContain("the Paperclip server did not answer");
+    } finally {
+      vi.useRealTimers();
+      await worker.stop({ drainTimeoutMs: 10 });
+    }
   });
 
   it("does not abandon an in-flight handler, so a started mutation is not applied twice", async () => {

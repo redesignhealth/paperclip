@@ -180,7 +180,7 @@ describe("claude runtime MCP servers", () => {
     );
     expect(args).toContain("--mcp-config");
     expect(args).toContain("--strict-mcp-config");
-    expect(env.MCP_TOOL_TIMEOUT).toBe("25000");
+    expect(env.MCP_TOOL_TIMEOUT).toBe("30000");
     expect(logs.join("")).toContain("No Tools");
 
     const podVisible = JSON.stringify({ args, env, written });
