@@ -2415,7 +2415,11 @@ export function routineService(
           activityGateScope: patch.activityGateScope ?? locked.activityGateScope,
           variables: nextVariables,
           env: nextEnv,
-          responsibleUserId: locked.responsibleUserId ?? responsibleUserId,
+          // A claim only lands for the claimant themself; the route's pre-read of the owner can be stale.
+          responsibleUserId:
+            (patch.responsibleUserId !== undefined && patch.responsibleUserId === actor.userId
+              ? patch.responsibleUserId
+              : null) ?? locked.responsibleUserId ?? responsibleUserId,
           updatedByAgentId: actor.agentId ?? null,
           updatedByUserId: actor.userId ?? null,
         };
