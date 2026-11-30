@@ -328,12 +328,16 @@ function checkApiComment(words, from, state) {
   return null;
 }
 
-// Exactly "merge <number> --auto --squash" (flags in either order) or "merge <number> --disable-auto". Arming GitHub's
-// auto-merge is not a merge: GitHub merges later, only when the ruleset passes. No other flag is accepted, so --admin,
-// --repo, a branch or URL target and a plain merge all stay denied.
-function isPrAutoMergeToggle(rest) {
-  if (rest.length < 3 || rest[0] !== "merge" || !/^[0-9]+$/.test(rest[1])) return false;
-  const flags = rest.slice(2).slice().sort().join(" ");
+// Arming GitHub's auto-merge is not a merge: GitHub merges later, only when the ruleset passes. The whole command must
+// be exactly "gh pr merge <number> --auto --squash" (flags in either order) or "gh pr merge <number> --disable-auto".
+// Nothing may come before "pr" and no other flag is accepted, so --admin, --repo, -R, a branch or URL target and a
+// plain merge all stay denied. It must also target the workspace's own repo: a GH_REPO or GH_HOST assignment, or a cd,
+// earlier in the same command line fails closed, because the guard can no longer tell which repo gh will act on.
+const PR_AUTO_MERGE_HINT = "BLOCKED by the Paperclip guard: builders may not merge a pull request. The only merge commands allowed are gh pr merge <number> --auto --squash and gh pr merge <number> --disable-auto, typed exactly like that, as a command of their own, with no cd before them and no --repo, -R, GH_REPO or other flag. They only turn GitHub's own auto-merge on or off for your pull request in this repository.";
+function isPrAutoMergeToggle(words, state) {
+  if (state.ghTargetOverride || state.cwdChanged) return false;
+  if (words.length < 5 || words[0] !== "gh" || words[1] !== "pr" || words[2] !== "merge" || !/^[0-9]+$/.test(words[3])) return false;
+  const flags = words.slice(4).sort().join(" ");
   return flags === "--auto --squash" || flags === "--disable-auto";
 }
 
@@ -343,8 +347,8 @@ function checkGh(words, state) {
   if (!group) return null;
   const action = words.slice(idx + 1).find((w) => !w.startsWith("-"));
   if (group === "pr" && action === "merge") {
-    if (POLICY.allowPrAutoMerge && isPrAutoMergeToggle(words.slice(idx + 1))) return null;
-    return deny("merging a pull request");
+    if (POLICY.allowPrAutoMerge && isPrAutoMergeToggle(words, state)) return null;
+    return deny("merging a pull request", POLICY.allowPrAutoMerge ? PR_AUTO_MERGE_HINT : undefined);
   }
   if ((group === "pr" && (action === "comment" || action === "review")) || (group === "issue" && action === "comment")) {
     const dismissed = checkCommentBody(words, idx + 1, state);
@@ -408,6 +412,7 @@ function relativeScript(word) {
 
 function checkSimple(input, _cwd, state) {
   const cwd = state.cwd;
+  if (input.some((w) => /^(GH_REPO|GH_HOST|GH_ENTERPRISE_TOKEN|GH_CONFIG_DIR)=/.test(w))) state.ghTargetOverride = true;
   let words = input.slice();
   for (let guard = 0; guard < 20 && words.length > 0; guard++) {
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) { words.shift(); continue; }
@@ -422,6 +427,7 @@ function checkSimple(input, _cwd, state) {
     const target = words.slice(1).find((w) => !w.startsWith("-"));
     // An unknown or computed directory means later branch lookups cannot be trusted, so they fail closed.
     state.cwd = target && !/[$~]|\$\(/.test(target) ? path.resolve(state.cwd, target) : path.join(path.sep, "paperclip-unknown-directory");
+    state.cwdChanged = true;
     return null;
   }
   // mcp is a Pi tool, not a shell command. Run in bash it is not a binary in the pod, and the generic "unlisted" reply would

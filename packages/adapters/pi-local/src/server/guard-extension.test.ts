@@ -63,6 +63,8 @@ describe("guard: pre-approved builder flow", () => {
     "gh pr merge 12 --auto --squash",
     "gh pr merge 12 --squash --auto",
     "gh pr merge 12 --disable-auto",
+    "gh pr ready 12 && gh pr merge 12 --auto --squash",
+    "timeout 60 gh pr merge 12 --auto --squash",
     "gh api repos/o/r/pulls/12/comments",
     "terraform plan -out=plan.tfplan",
     "curl -s -H \"Authorization: Bearer $PAPERCLIP_API_KEY\" \"$PAPERCLIP_API_URL/api/issues/1\"",
@@ -141,6 +143,17 @@ describe("guard: deny list", () => {
     ["gh pr merge https://github.com/o/r/pull/12 --auto --squash", "merging a pull request"],
     ["gh pr merge 12 --disable-auto --squash", "merging a pull request"],
     ["gh pr merge 12 13 --auto --squash", "merging a pull request"],
+    ["gh --repo=o/r pr merge 12 --auto --squash", "merging a pull request"],
+    ["gh -Ro/r pr merge 12 --disable-auto", "merging a pull request"],
+    ["gh pr merge 12 --auto=true --squash", "merging a pull request"],
+    ["gh pr merge 12 --auto -s", "merging a pull request"],
+    ["gh pr merge 12 --auto --squash && gh pr merge 12", "merging a pull request"],
+    ["GH_REPO=o/r gh pr merge 12 --auto --squash", "merging a pull request"],
+    ["env GH_REPO=o/r gh pr merge 12 --auto --squash", "merging a pull request"],
+    ["export GH_REPO=o/r; gh pr merge 12 --auto --squash", "merging a pull request"],
+    ["GH_HOST=example.com gh pr merge 12 --disable-auto", "merging a pull request"],
+    ["cd ../other && gh pr merge 12 --auto --squash", "merging a pull request"],
+    ["pushd /tmp/work; gh pr merge 12 --disable-auto", "merging a pull request"],
     ["gh api -X PUT repos/o/r/pulls/12/merge", "merging a pull request"],
     ["curl -X PUT -H x https://api.github.com/repos/o/r/pulls/12/merge", "merging a pull request"],
     ["gh auth token", "credentials"],
@@ -227,6 +240,12 @@ describe("guard: everything else fails fast", () => {
     expect(bash("gh pr merge 1", infra)?.kind).toBe("deny");
     expect(bash("gh pr merge 1 --auto --squash", infra)?.kind).toBe("deny");
     expect(bash("gh pr merge 1 --disable-auto", infra)?.kind).toBe("deny");
+    // A separate -R value is read as the gh group, so it is refused as unlisted rather than denied. Either way it does not run.
+    expect(bash("gh -R o/r pr merge 12 --auto --squash")?.kind).toBe("unlisted");
+    const builderMerge = bash("gh pr merge 1");
+    expect(builderMerge && "hint" in builderMerge ? builderMerge.hint : "").toContain("--auto --squash");
+    const infraMerge = bash("gh pr merge 1", infra);
+    expect(infraMerge && "hint" in infraMerge ? infraMerge.hint : undefined).toBeUndefined();
     expect(resolvePiGuardPolicy("anything-else").profile).toBe("infrastructure");
     expect(resolvePiGuardPolicy("").profile).toBe("builder");
     expect(BUILDER_GUARD_POLICY.allowedTerraform).not.toContain("apply");
