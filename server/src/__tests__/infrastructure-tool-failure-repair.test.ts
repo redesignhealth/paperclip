@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
 import {
@@ -13,10 +13,43 @@ import {
 import { ToolGatewayHttpError, isPaperclipInfrastructureToolFailure } from "../services/tool-gateway.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
+// Control the event insert: `insertGate.hold` parks it until released, and
+// `insertGate.failNext` makes the next insert(s) reject. Everything else passes through.
+const insertGate = vi.hoisted(() => ({
+  hold: null as null | Promise<void>,
+  failNext: 0,
+  calls: 0,
+  entered: null as null | (() => void),
+}));
+vi.mock("../services/heartbeat-run-events.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat-run-events.js")>();
+  return {
+    ...actual,
+    appendHeartbeatRunEvent: async (...args: Parameters<typeof actual.appendHeartbeatRunEvent>) => {
+      insertGate.calls += 1;
+      insertGate.entered?.();
+      if (insertGate.hold) await insertGate.hold;
+      if (insertGate.failNext > 0) {
+        insertGate.failNext -= 1;
+        throw new Error("simulated insert failure");
+      }
+      return actual.appendHeartbeatRunEvent(...args);
+    },
+  };
+});
+
 describe("disposition repair after infrastructure tool failures (TECH-11277)", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   beforeAll(async () => { temporary = await startEmbeddedPostgresTestDatabase("infra-failure-repair-"); db = createDb(temporary.connectionString); }, 20_000);
+  beforeEach(() => {
+    resetInfrastructureToolFailureMemoryForTests();
+    insertGate.hold = null;
+    insertGate.failNext = 0;
+    insertGate.calls = 0;
+    insertGate.entered = null;
+  });
+  afterEach(() => { vi.useRealTimers(); });
   afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
   async function fixture(opts: { finalMessage: boolean }) {
@@ -87,18 +120,54 @@ describe("disposition repair after infrastructure tool failures (TECH-11277)", (
 
   it("still delays the repair when the failure insert has not committed before recovery runs", async () => {
     const f = await fixture({ finalMessage: true });
-    resetInfrastructureToolFailureMemoryForTests();
-    const inFlight = f.flag(); // not awaited: the insert is slower than finalization
+    let release!: () => void;
+    insertGate.hold = new Promise<void>((resolve) => { release = resolve; });
+    const entered = new Promise<void>((resolve) => { insertGate.entered = resolve; });
+    const inFlight = f.flag(); // not awaited: the insert is parked until released
+    await entered;
+    // Deterministically uncommitted: the insert is parked, so the DB has no event yet.
+    expect(await f.failureEvents()).toHaveLength(0);
     expect(await f.recovery.reconcileLegacyContinuation(f.runId)).toBe("queued");
     const repairs = await f.repairRuns();
     expect(repairs.filter(r => r.status === "queued")).toHaveLength(0);
     expect(repairs[0].status).toBe("scheduled_retry");
+    release();
     await inFlight;
+    expect(await f.failureEvents()).toHaveLength(1);
+  });
+
+  it("retries the insert on a later failure after the first insert failed, and keeps the local flag", async () => {
+    const f = await fixture({ finalMessage: true });
+    insertGate.failNext = 1;
+    await f.flag();
+    expect(await f.failureEvents()).toHaveLength(0);
+    expect(await hasInfrastructureToolFailure(db, { companyId: f.companyId, runId: f.runId })).toBe(true);
+    await f.flag();
+    expect(insertGate.calls).toBe(2);
+    expect(await f.failureEvents()).toHaveLength(1);
+    await f.flag(); // persisted now: no further writes
+    expect(insertGate.calls).toBe(2);
+  });
+
+  it("collapses concurrent failures into one in-flight insert", async () => {
+    const f = await fixture({ finalMessage: true });
+    await Promise.all([f.flag(), f.flag(), f.flag()]);
+    expect(insertGate.calls).toBe(1);
+    expect(await f.failureEvents()).toHaveLength(1);
+  });
+
+  it("stops honoring the in-memory flag after its TTL and falls back to the database", async () => {
+    const f = await fixture({ finalMessage: true });
+    insertGate.failNext = 1; // never persisted, so only the memory flag knows
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await f.flag();
+    expect(await hasInfrastructureToolFailure(db, { companyId: f.companyId, runId: f.runId })).toBe(true);
+    vi.setSystemTime(Date.now() + 61 * 60 * 1000);
+    expect(await hasInfrastructureToolFailure(db, { companyId: f.companyId, runId: f.runId })).toBe(false);
   });
 
   it("settles an in-flight record, and the persisted event survives a restart", async () => {
     const f = await fixture({ finalMessage: true });
-    resetInfrastructureToolFailureMemoryForTests();
     void f.flag();
     await settleInfrastructureToolFailureRecords(f.runId);
     expect(await f.failureEvents()).toHaveLength(1);
@@ -106,9 +175,8 @@ describe("disposition repair after infrastructure tool failures (TECH-11277)", (
     expect(await hasInfrastructureToolFailure(db, { companyId: f.companyId, runId: f.runId })).toBe(true);
   });
 
-  it("writes at most one event per run, including across a second instance", async () => {
+  it("normally writes one event per run, including across a second instance that finds the stored event", async () => {
     const f = await fixture({ finalMessage: true });
-    resetInfrastructureToolFailureMemoryForTests();
     await Promise.all([f.flag(), f.flag(), f.flag()]);
     await f.flag();
     expect(await f.failureEvents()).toHaveLength(1);

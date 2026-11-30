@@ -61,6 +61,7 @@ import {
   encodeDuplexFrame,
 } from "./duplex-frame-codec.js";
 import { DUPLEX_CHANNEL_LOST_ERROR_CODE } from "./bridge-transport-contract.js";
+import { subscribeBridgeInfrastructureFailures } from "./bridge-infrastructure-failure.js";
 import {
   DUPLEX_COUNTER_CHANNEL_OPEN_TOTAL,
   DUPLEX_COUNTER_FALLBACK_TOTAL,
@@ -5280,6 +5281,94 @@ describe("sandbox adapter execution targets", () => {
       expect(getBridgeBodyReservedBytesForTest()).toBe(0);
     }
   }, 20000);
+
+  describe("infrastructure failure reporting", () => {
+    async function runWithApi(
+      runId: string,
+      handler: Parameters<typeof createServer>[1],
+      act: (session: http2.ClientHttp2Session, bridgeToken: string) => Promise<void>,
+    ) {
+      const api = createServer(handler);
+      await new Promise<void>((resolve, reject) => {
+        api.once("error", reject);
+        api.listen(0, "127.0.0.1", () => resolve());
+      });
+      const address = api.address();
+      if (!address || typeof address === "string") throw new Error("Expected a TCP port.");
+      const { remoteCwd } = await createSandboxWorkspace("paperclip-infra-failure-");
+      const sessionRef: { current: http2.ClientHttp2Session | null } = { current: null };
+      let bridgeToken = "";
+      const { runner } = makeHttp2SelectionRunner((ctx) => {
+        bridgeToken = ctx.bridgeToken;
+        ctx.emitReady();
+        sessionRef.current = ctx.connectHttp2();
+      });
+      const target: AdapterSandboxExecutionTarget = duplexSandboxTarget(remoteCwd, runner);
+      const failures: Array<{ kind: string; status: number | null }> = [];
+      const off = subscribeBridgeInfrastructureFailures(runId, (f) => failures.push({ kind: f.kind, status: f.status }));
+      const bridge = await startTestDuplexBridge(runId, target, `http://127.0.0.1:${address.port}`);
+      try {
+        await waitForCondition(() => sessionRef.current !== null, "the http2 client session to open", 4000);
+        await act(sessionRef.current!, bridgeToken);
+      } finally {
+        off();
+        sessionRef.current?.close();
+        await bridge?.stop();
+        await new Promise<void>((resolve) => api.close(() => resolve()));
+      }
+      return failures;
+    }
+
+    it("records a 5xx from the Paperclip API as an infrastructure failure", async () => {
+      const failures = await runWithApi(
+        "run-infra-5xx",
+        (_req, res) => { res.writeHead(503, { "content-type": "application/json" }); res.end("{}"); },
+        async (session, token) => {
+          const response = await http2TestRequest(session, {
+            method: "GET", path: "/api/agents/me", headers: { authorization: `Bearer ${token}` },
+          });
+          expect(response.status).toBe(503);
+        },
+      );
+      expect(failures).toEqual([{ kind: "http_5xx", status: 503 }]);
+    });
+
+    it("does not record a 4xx", async () => {
+      const failures = await runWithApi(
+        "run-infra-4xx",
+        (_req, res) => { res.writeHead(404, { "content-type": "application/json" }); res.end("{}"); },
+        async (session, token) => {
+          const response = await http2TestRequest(session, {
+            method: "GET", path: "/api/agents/me", headers: { authorization: `Bearer ${token}` },
+          });
+          expect(response.status).toBe(404);
+        },
+      );
+      expect(failures).toEqual([]);
+    });
+
+    it("does not record a request the client cancelled while the API was slow", async () => {
+      let apiSawRequest!: () => void;
+      const apiSeen = new Promise<void>((resolve) => { apiSawRequest = resolve; });
+      let apiConnClosed!: () => void;
+      const apiClosed = new Promise<void>((resolve) => { apiConnClosed = resolve; });
+      const failures = await runWithApi(
+        "run-infra-caller-abort",
+        (_req, res) => { apiSawRequest(); res.on("close", () => apiConnClosed()); },
+        async (session, token) => {
+          const stream = session.request({ ":method": "GET", ":path": "/api/agents/me", authorization: `Bearer ${token}` });
+          stream.on("error", () => undefined);
+          stream.end();
+          await apiSeen;
+          stream.close(http2.constants.NGHTTP2_CANCEL);
+          // The host forward aborted: the API connection closed.
+          await apiClosed;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        },
+      );
+      expect(failures).toEqual([]);
+    });
+  });
 
   it("test_a_denied_concatenated_response_body_never_allocates_the_copy", async () => {
     // Leave room for the one response chunk but not for the second,

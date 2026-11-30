@@ -1,4 +1,5 @@
 import { execFile as execFileCallback, spawn } from "node:child_process";
+import { BridgeDeadlineAbortError } from "./bridge-infrastructure-failure.js";
 import { createServer } from "node:http";
 import fs, { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -2290,6 +2291,7 @@ describe("sandbox callback bridge", () => {
 
     const { runtimeSpan, workerErrors } = createWorkerErrorCapture();
     let handlerAborted = false;
+    let abortReason: unknown;
 
     const worker = await startSandboxCallbackBridgeWorker({
       client,
@@ -2304,6 +2306,7 @@ describe("sandbox callback bridge", () => {
         new Promise<{ status: number; body?: string }>((_resolve, reject) => {
           options?.signal.addEventListener("abort", () => {
             handlerAborted = true;
+            abortReason = options?.signal.reason;
             reject(new Error("aborted by worker"));
           });
         }),
@@ -2314,6 +2317,8 @@ describe("sandbox callback bridge", () => {
     await waitFor(() => responseWrites.some((write) => write.path === responsePath), 3_000);
 
     expect(handlerAborted).toBe(true);
+    // A request timeout aborts with the marked deadline reason, so the host records an infrastructure timeout.
+    expect(abortReason).toBeInstanceOf(BridgeDeadlineAbortError);
     expect(workerErrors.some((message) => message.includes("timed out"))).toBe(true);
     // Exactly one response landed: the handler's non-retryable 504. The recovery
     // path wrote no competing 503, and the aborted handler wrote no retryable 502.

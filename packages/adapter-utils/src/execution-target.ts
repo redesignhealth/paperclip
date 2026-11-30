@@ -96,6 +96,7 @@ import {
 } from "./server-utils.js";
 import {
   classifyBridgeForwardError,
+  isBridgeCallerAbort,
   isBridgeInfrastructureStatus,
   reportBridgeInfrastructureFailure,
 } from "./bridge-infrastructure-failure.js";
@@ -4708,15 +4709,17 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
 
   // Report infrastructure failures of a forwarded callback to the host's per-run
   // listener, then return or rethrow unchanged. Only the bridge's own forward
-  // timeout, a transport error, or a 5xx counts. A request the caller aborted
-  // (run cancellation, watchdog, closed stream) is not a failure of the Paperclip
+  // timeout, a transport error, or a 5xx counts. The file bridge worker aborts the
+  // handler with a BridgeDeadlineAbortError when its route deadline, request
+  // timeout, or watchdog fires, so that abort is a timeout and is reported. A
+  // caller cancellation (a closed HTTP/2 stream) is not a failure of the Paperclip
   // server, and neither is host-side bridge capacity pressure
   // (`BridgeProcessCapacityError` is the bridge process's own memory ceiling,
   // not the API being overloaded), so neither is reported.
   const forwardBridgeRequest: typeof forwardBridgeRequestUninstrumented = async (request, signal, options) => {
     try {
       const response = await forwardBridgeRequestUninstrumented(request, signal, options);
-      if (isBridgeInfrastructureStatus(response.status) && !signal?.aborted) {
+      if (isBridgeInfrastructureStatus(response.status) && !isBridgeCallerAbort(signal)) {
         reportBridgeInfrastructureFailure(input.runId, {
           kind: "http_5xx",
           status: response.status,

@@ -14,6 +14,7 @@ import {
   type SandboxCallbackBridgeBody,
 } from "./sandbox-callback-bridge-body.js";
 import type { BridgeBodyReservation } from "./http2-bridge-server.js";
+import { BridgeDeadlineAbortError } from "./bridge-infrastructure-failure.js";
 
 import {
   runWithoutActiveStep,
@@ -1598,7 +1599,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       armRequestTimer(requestTimeoutMs, () => {
         void recoverFromRequestFailure(new Error(
           describeBridgeRequestTimeout(requestLabel, requestTimeoutMs),
-        ));
+        ), { deadline: true });
         // The loop used to move on at the timeout. Free the sequential lane so
         // the next request does not wait behind a handler that never settles.
         releaseLane?.();
@@ -1798,7 +1799,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
             }
             if (guard.claim === "handler") {
               const message = `Bridge route deadline of ${matched.responseDeadlineMs}ms elapsed for ${request.method} ${request.path}.`;
-              guard.controller.abort(new Error(message));
+              guard.controller.abort(new BridgeDeadlineAbortError(message));
               scheduleAbortedHandlerBackstop(fileName, guard, message);
               // The handler was told to stop. Free its slot now, so a handler
               // that ignores the abort cannot hold the route shut for the rest
@@ -2018,7 +2019,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // wins over the drain 503, exactly like the earlier stop behavior.
   const failPendingRequests = async (
     message: string,
-    options: { abandonInFlight?: boolean } = {},
+    // `deadline` marks the abort as a Paperclip-side request deadline (the sequential
+    // request timeout), which the host reports as an infrastructure timeout. The
+    // watchdog and worker-failure recovery leave it unset: a dead sandbox channel is
+    // not the Paperclip server being slow.
+    options: { abandonInFlight?: boolean; deadline?: boolean } = {},
   ) => {
     if (options.abandonInFlight) {
       // Abort every in-flight handler first, then arm its 504 backstop. The loop
@@ -2033,7 +2038,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // host mutation, so a retryable status there could apply the mutation twice.
       for (const [fileName, guard] of inFlightRequestGuards.entries()) {
         if (guard.claim === "handler" && !guard.route) {
-          guard.controller.abort(new Error(message));
+          guard.controller.abort(options.deadline ? new BridgeDeadlineAbortError(message) : new Error(message));
           scheduleAbortedHandlerBackstop(fileName, guard, message);
         }
       }
@@ -2179,11 +2184,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // The recovery pass for a request on the sequential lane that failed or timed
   // out while the loop does not await it (route policies on). It is the same
   // pass the loop runs when its awaited request fails.
-  const recoverFromRequestFailure = async (error: unknown) => {
+  const recoverFromRequestFailure = async (error: unknown, options: { deadline?: boolean } = {}) => {
     const message = buildWorkerFailureMessage(error);
     await surfaceRunError(new Error(message));
     try {
-      await failPendingRequests(message, { abandonInFlight: true });
+      await failPendingRequests(message, { abandonInFlight: true, deadline: options.deadline });
     } catch (failPendingError) {
       console.warn(
         `[paperclip] sandbox callback bridge failed to abort queued requests after a request failure: ${failPendingError instanceof Error ? failPendingError.message : String(failPendingError)}`,
@@ -2453,7 +2458,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
             const message = buildWorkerFailureMessage(error);
             await surfaceRunError(new Error(message));
             try {
-              await failPendingRequests(message, { abandonInFlight: true });
+              await failPendingRequests(message, { abandonInFlight: true, deadline: true });
             } catch (failPendingError) {
               console.warn(
                 `[paperclip] sandbox callback bridge failed to abort queued requests after a request failure: ${failPendingError instanceof Error ? failPendingError.message : String(failPendingError)}`,

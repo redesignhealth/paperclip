@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  BridgeDeadlineAbortError,
   classifyBridgeForwardError,
+  isBridgeCallerAbort,
   isBridgeInfrastructureStatus,
   reportBridgeInfrastructureFailure,
   subscribeBridgeInfrastructureFailures,
@@ -34,11 +36,31 @@ describe("classifyBridgeForwardError", () => {
   it("records the bridge's own timeout", () => {
     expect(classifyBridgeForwardError(named("TimeoutError"), new AbortController().signal, never)).toBe("timeout");
   });
-  it("does not record a caller abort (cancellation, watchdog, closed stream)", () => {
+  it("does not record a caller cancellation (closed stream, run cancellation)", () => {
     const controller = new AbortController();
-    controller.abort(named("AbortError"));
+    controller.abort();
+    expect(isBridgeCallerAbort(controller.signal)).toBe(true);
     expect(classifyBridgeForwardError(named("AbortError"), controller.signal, never)).toBeNull();
     expect(classifyBridgeForwardError(named("TimeoutError"), controller.signal, never)).toBeNull();
+    const withReason = new AbortController();
+    withReason.abort(new Error("run cancelled"));
+    expect(classifyBridgeForwardError(new Error("run cancelled"), withReason.signal, never)).toBeNull();
+  });
+  it("records a bridge deadline abort, which arrives on the caller signal", () => {
+    // The file bridge worker aborts the handler's signal when its route
+    // deadline or request timeout fires; that is the timeout this PR records.
+    const controller = new AbortController();
+    const reason = new BridgeDeadlineAbortError("Bridge route deadline of 45000ms elapsed");
+    controller.abort(reason);
+    expect(isBridgeCallerAbort(controller.signal)).toBe(false);
+    expect(classifyBridgeForwardError(reason, controller.signal, never)).toBe("timeout");
+    // fetch rejects with the signal's reason, but a wrapped error still classifies by the signal.
+    expect(classifyBridgeForwardError(named("AbortError"), controller.signal, never)).toBe("timeout");
+  });
+  it("still skips host capacity pressure on a deadline abort", () => {
+    const controller = new AbortController();
+    controller.abort(new BridgeDeadlineAbortError("deadline"));
+    expect(classifyBridgeForwardError(new Error("capacity"), controller.signal, () => true)).toBeNull();
   });
   it("does not record an ambiguous AbortError or host capacity pressure", () => {
     expect(classifyBridgeForwardError(named("AbortError"), undefined, never)).toBeNull();
