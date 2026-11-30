@@ -4,7 +4,8 @@ import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-
 import { AsyncLocalStorage } from "node:async_hooks";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
-import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { isHeartbeatRunTerminalStatus, setHeartbeatRunProcessStartedAtIfUnset } from "./run-lifecycle.js";
+import { markRunPhase } from "./run-phase-timings.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
   configuredPaperclipApiBaseUrl,
@@ -672,7 +673,16 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                     }
                   : {}),
               },
-              onTaskDispatched: markDispatchStarted,
+              onTaskDispatched: async () => {
+                markDispatchStarted();
+                // A reused warm pod never spawns a process, so onSpawn does not fire and
+                // process_started_at would stay empty. Dispatch is the equivalent moment.
+                if (executionTarget?.kind === "remote") {
+                  const at = new Date();
+                  markRunPhase(run.id, { agentStartedAtMs: at.getTime() }, { keepExisting: true });
+                  await setHeartbeatRunProcessStartedAtIfUnset(db, run.id, at).catch(() => {});
+                }
+              },
               runnerExecutionTarget: executionTarget,
               runnerIngressAuthorized: isRunnerIngressAuthorized(
                 nativeRuntimeResolution,
@@ -716,6 +726,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               }).syncIssueSafely,
               onSpawn: async (meta) => {
                 markDispatchStarted();
+                markRunPhase(run.id, { agentStartedAtMs: Date.now() });
                 await persistRunProcessMetadata(run.id, { ...meta, targetKind: executionTarget?.kind ?? "local" });
               },
             });
@@ -937,6 +948,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               },
               onSpawn: async (meta) => {
                 markDispatchStarted();
+                markRunPhase(run.id, { agentStartedAtMs: Date.now() });
                 await persistRunProcessMetadata(run.id, {
                   pid: meta.pid,
                   processGroupId:
@@ -955,6 +967,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       adapterResult = await guardedDispatch.resultPromise;
     }
     adapterResult = identityRedactor.redact(adapterResult);
+    markRunPhase(run.id, { agentExitedAtMs: Date.now() });
     if (run.runtimeMode === "legacy" && hasWorkspaceRestoreFailure(adapterResult.resultJson)
         && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox") {
       const requiredWorkspaceRestoreEvidence = {

@@ -83,6 +83,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
+import { logRunPhaseTimings } from "./run-phase-timings.js";
 import { publishLiveEvent } from "../live-events.js";
 import {
   appendHeartbeatRunEvent,
@@ -553,6 +554,12 @@ function buildRunEventRuntimeProgress(input: {
     lastAssistantSnippet,
     lastEventAt: input.at,
   };
+}
+
+/** Fill process_started_at for a run whose agent process start was not otherwise recorded (e.g. a reused warm pod). */
+export async function setHeartbeatRunProcessStartedAtIfUnset(db: Db, runId: string, at: Date) {
+  await db.update(heartbeatRuns).set({ processStartedAt: at, updatedAt: new Date() })
+    .where(and(eq(heartbeatRuns.id, runId), isNull(heartbeatRuns.processStartedAt)));
 }
 
 export async function persistHeartbeatRunProcessMetadata(
@@ -1091,6 +1098,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       });
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
+      if (isHeartbeatRunTerminalStatus(updated.status) && previousStatus?.status !== updated.status) await logRunPhaseTimings(db, updated);
     }
 
     return updated;
@@ -1215,6 +1223,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       });
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
+      if (isHeartbeatRunTerminalStatus(updated.status) && previousStatus?.status !== updated.status) await logRunPhaseTimings(db, updated);
       return { run: updated, updated: true as const };
     }
 
