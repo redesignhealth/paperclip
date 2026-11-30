@@ -12,7 +12,7 @@ DIG = "sha256:" + "a" * 64
 
 
 def doc(**kw):
-    base = {"state": "sync", "head": SHA, "digest": DIG, "empty": False}
+    base = {"state": "sync", "head": SHA, "digest": DIG, "empty": False, "mechanical_ok": True}
     base.update(kw)
     return json.dumps(base)
 
@@ -31,6 +31,13 @@ class ParseTests(unittest.TestCase):
             doc(digest=None), doc(digest="sha256:" + "A" * 64), doc(digest="sha256:" + "a" * 63), doc(digest=DIG + "\n"),
             doc(empty="true"), doc(empty=1), doc(empty=None), "x" * 5000,
             json.dumps({"state": "sync", "head": SHA}),
+            # TECH-11383: the mechanical verdict is mandatory, a real boolean, and consistent with its reason
+            json.dumps({"state": "sync", "head": SHA, "digest": DIG, "empty": False}),
+            doc(mechanical_ok="true"), doc(mechanical_ok=1), doc(mechanical_ok=None),
+            doc(mechanical_ok=True, mechanical_reason="LOCKFILE_CHANGED"),
+            doc(mechanical_ok=False), doc(mechanical_ok=False, mechanical_reason="x`\n@team"),
+            doc(mechanical_ok=False, mechanical_reason="lower"), doc(mechanical_ok=False, mechanical_reason=5),
+            doc(mechanical_ok=False, mechanical_reason="A" * 41),
         ]
         for text in bad:
             with self.subTest(text=str(text)[:40]):
@@ -42,12 +49,27 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(n.state, "not-sync")
         self.assertEqual(n.reason, "")
         s = sg.parse(doc(path="../../x", note="<script>"), SHA)
-        self.assertEqual(json.loads(s.to_json()), {"state": "sync", "head": SHA, "digest": DIG, "empty": False})
+        self.assertEqual(json.loads(s.to_json()), {"state": "sync", "head": SHA, "digest": DIG, "empty": False, "mechanical_ok": True})
 
     def test_round_trip_through_the_job_output(self):
         for s in (sg.parse(doc(), SHA), sg.parse(doc(empty=True), SHA), sg.UNAVAILABLE,
                   sg.SyncShape("not-sync", head=SHA, reason="BASE_NOT_MERGE")):
             self.assertEqual(sg.parse(s.to_json(), SHA), s if s.state != "unavailable" else sg.UNAVAILABLE)
+
+
+class MechanicalFieldTests(unittest.TestCase):
+    def test_failed_mechanical_verdict_keeps_only_a_fixed_reason(self):
+        s = sg.parse(doc(mechanical_ok=False, mechanical_reason="LOCKFILE_CHANGED", path="../x"), SHA)
+        self.assertEqual((s.state, s.mechanical_ok, s.mechanical_reason), ("sync", False, "LOCKFILE_CHANGED"))
+        self.assertEqual(
+            json.loads(s.to_json()),
+            {"state": "sync", "head": SHA, "digest": DIG, "empty": False, "mechanical_ok": False, "mechanical_reason": "LOCKFILE_CHANGED"},
+        )
+        self.assertEqual(sg.parse(s.to_json(), SHA), s)
+
+    def test_default_is_closed(self):
+        self.assertFalse(sg.SyncShape("sync", head=SHA, digest=DIG).mechanical_ok)
+        self.assertTrue(sg.parse(doc(), SHA).mechanical_ok)
 
 
 class MainTests(unittest.TestCase):

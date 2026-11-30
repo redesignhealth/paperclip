@@ -64,7 +64,7 @@ function treeDiff(cwd, from, to, { summarize, base }) {
   for (let i = 0; i + 1 < parts.length; i += 2) {
     const meta = parts[i].split(" ");
     if (!parts[i].startsWith(":") || meta.length < 5) throw new Error(`unexpected diff-tree record: ${JSON.stringify(parts[i])}`);
-    changes.push({ path: parts[i + 1], newBlob: meta[3], status: meta[4] });
+    changes.push({ path: parts[i + 1], newBlob: meta[3], newMode: meta[1], status: meta[4] });
   }
   const mechanical = [];
   const hunkPaths = [];
@@ -104,8 +104,13 @@ export function emptyDocument(base, head, merges) {
   return `${out.join("\n")}\n`;
 }
 
-/** Build the document for `head` against `base`. Returns { document, digest, files, changed_lines, chars, ... }. */
-export function buildResolutionDiff(cwd, { head, base }) {
+/**
+ * Build the document for `head` against `base`. Returns { document, digest, files, changed_lines, chars, ... }.
+ * `collect` (optional array) receives one record per chain commit, oldest first, for the merge gate's check of the
+ * mechanical lines (lib/mechanicalverify.mjs): { sha, parents, mechanical: [{ path, rule, status, blob, mode }] }.
+ * It does not change the document or the digest.
+ */
+export function buildResolutionDiff(cwd, { head, base }, collect = null) {
   assertGitSupportsAttrPin(cwd);
   const chain = gitOut(cwd, ["rev-list", "--first-parent", "--reverse", `${base}..${head}`]).split("\n").filter(Boolean);
   const emptyTree = gitOut(cwd, ["hash-object", "-t", "tree", "/dev/null"]);
@@ -129,6 +134,11 @@ export function buildResolutionDiff(cwd, { head, base }) {
       from = parents.length === 1 ? gitOut(cwd, ["rev-parse", `${parents[0]}^{tree}`]) : emptyTree;
     }
     const { mechanical, diffText } = treeDiff(cwd, from, tree, { summarize, base });
+    collect?.push({
+      sha,
+      parents,
+      mechanical: mechanical.map((m) => ({ path: m.path, rule: m.rule, status: m.status, blob: m.newBlob, mode: m.newMode })),
+    });
     for (const m of mechanical) {
       out.push(`mechanical ${m.rule} ${m.path} ${m.status === "D" ? "deleted" : m.newBlob}`);
       mechanicalFiles += 1;

@@ -32,7 +32,7 @@ function checkLockfile(cwd, masterRev) {
     : step("lockfile", "fail", "pnpm-lock.yaml differs from master. A PR must not edit it; restore master's copy.");
 }
 
-function checkGenerated(cwd, changed, buildCmd) {
+export function checkGenerated(cwd, changed, buildCmd) {
   const affected = affectedGenerators(changed);
   if (affected.length === 0) return step("generated", "pass", "no generator affected");
   const problems = [];

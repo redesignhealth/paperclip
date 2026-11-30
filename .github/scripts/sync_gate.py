@@ -2,7 +2,8 @@
 
 `verify-sync` runs `upstream-sync/cli.mjs gate-verify` over git objects it fetched itself, so its output is derived from
 PR-controlled data. Nothing from it is passed on except what `parse` accepts here: a fixed state, a full 40-hex head,
-a `sha256:<64 hex>` digest and a boolean, rebuilt as canonical JSON. Anything else (extra states, odd characters, a
+a `sha256:<64 hex>` digest, two booleans (`empty`, `mechanical_ok`) and, when mechanical verification failed, a fixed
+upper-case reason code, rebuilt as canonical JSON. Anything else (extra states, odd characters, a
 missing field, no output at all) becomes `unavailable`, which the gate treats as "no sync approval is possible".
 
 Entry point (stdlib only, run by the `verify-sync` job): reads the tool's JSON from SYNC_RESULT_FILE (may be absent),
@@ -32,6 +33,10 @@ class SyncShape:
     digest: str = ""
     empty: bool = False
     reason: str = ""
+    # TECH-11383: did every mechanical path (lockfile, migration, journal, snapshot) pass its check? False by default and
+    # on any doubt: a sync path (empty or supplied diff) is open only when this is True.
+    mechanical_ok: bool = False
+    mechanical_reason: str = ""
 
     @property
     def usable(self) -> bool:
@@ -44,6 +49,9 @@ class SyncShape:
         if self.state == "sync":
             doc["digest"] = self.digest
             doc["empty"] = self.empty
+            doc["mechanical_ok"] = self.mechanical_ok
+            if not self.mechanical_ok and self.mechanical_reason:
+                doc["mechanical_reason"] = self.mechanical_reason
         if self.state == "not-sync" and self.reason:
             doc["reason"] = self.reason
         return json.dumps(doc, separators=(",", ":"), sort_keys=True)
@@ -68,10 +76,15 @@ def parse(text: Any, expected_head: str) -> SyncShape:
     if state == "not-sync":
         reason = doc.get("reason", "")
         return SyncShape("not-sync", head=head, reason=reason if isinstance(reason, str) and _REASON_RE.fullmatch(reason) else "")
-    digest, empty = doc.get("digest"), doc.get("empty")
-    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest) or not isinstance(empty, bool):
+    digest, empty, ok = doc.get("digest"), doc.get("empty"), doc.get("mechanical_ok")
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest) or not isinstance(empty, bool) or not isinstance(ok, bool):
         return UNAVAILABLE
-    return SyncShape("sync", head=head, digest=digest, empty=empty)
+    why = doc.get("mechanical_reason")
+    if ok and why is not None:
+        return UNAVAILABLE  # a pass with a failure reason is inconsistent
+    if not ok and not (isinstance(why, str) and _REASON_RE.fullmatch(why)):
+        return UNAVAILABLE  # a failure must say which fixed reason; never a free-text or missing one
+    return SyncShape("sync", head=head, digest=digest, empty=empty, mechanical_ok=ok, mechanical_reason="" if ok else why)
 
 
 def main() -> int:

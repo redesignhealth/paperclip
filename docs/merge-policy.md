@@ -49,6 +49,20 @@ the machine gate is live.
   round for the exact head must be a completed `APPROVE-DIFF` whose `diff_digest` equals the recomputed digest; the PR
   then gets the supplied-diff disclosure comment. A null, malformed or different digest, a failed fetch or any tool
   error is non-success. An `APPROVE-DIFF` never counts for a PR that is not sync-shaped.
+- **Mechanical paths (TECH-11383).** The same recompute checks every mechanical path, with the rules read from the trusted
+  checkout. For each merge commit (P1 fork side, P2 upstream): no lockfile path differs between P1 and the merge; the
+  migration `.sql` files are exactly P1's plus upstream's new ones under the names `planRenumber` gives them, with
+  upstream's bytes (none of ours changed, moved or gone); a journal or snapshot that differs from git's automatic merge
+  must equal what the sync tool's own pure derivation (`deriveSettlement`, `mergeJournal`, shared with the builder) yields
+  from P1 and P2. A fix commit touching a lockfile, migration, journal or snapshot fails. Any failure, an unknown
+  mechanical rule, or a generated-file line sets `mechanical_ok` false: the empty and supplied-diff paths are then closed
+  (`MECHANICAL_NOT_VERIFIED`, pending; an ordinary full-diff `APPROVE` is unaffected). A git error is `unavailable`.
+  A clean merge whose upstream migration would need renumbering (its number is not above the fork's highest) is refused
+  with `MIGRATION_MISMATCH`: `merge-clean` routes real collisions to `start-conflict` because both journals conflict, so it
+  only arises from a hand-built merge, and it needs `start-conflict`'s settlement or a person.
+  Generated files: the gate cannot run generators, so it does not accept a generated-file line. The
+  `verify-generated` command regenerates and fails on any difference for a merge-shaped head, but no workflow runs it
+  yet: a `pull_request` workflow reads its definition from the PR's own copy, so the gate could not rely on it.
 - **Empty.** A merge-only head whose recomputed document is byte-equal to the empty document (clean merges, no fix
   commits, no mechanical lines) passes `argus-gate` without a review, provided no ordinary Argus round exists for that
   head: a `BLOCKING` or unfinished ordinary round still decides. `ci-aggregate` still applies.
@@ -56,8 +70,9 @@ the machine gate is live.
 What this does not cover:
 
 - Clean upstream code is unreviewed by design, including clean upstream changes under `.github/`.
-- Mechanical paths (lockfiles, migrations, registered generated files) appear in the resolution diff as a blob sha
-  only. The digest binds which blob is there, but Argus never sees its content and the gate does not re-derive it.
+- Registered generated files: a sync PR whose merge settles one cannot pass by the sync paths until the
+  `verify-generated` check runs in CI and is bound to the gate (see above). Content that is exactly git's automatic merge is clean
+  upstream code and is not re-derived.
 - The repo-admin bypass on the master ruleset (TECH-9840) is unchanged.
 
 ## Factory auto-merge exception (TECH-11016)

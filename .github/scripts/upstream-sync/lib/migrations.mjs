@@ -12,10 +12,19 @@ const KEEP_SNAPSHOTS = 5; // matches the db package's `prune:snapshots`
 const pad = (n) => String(n).padStart(4, "0");
 const numberOf = (name) => Number(name.slice(0, 4));
 
+export const MIGRATION_NAME_RE = /^\d{4}_.+\.sql$/;
+
 export function listMigrationNames(cwd, rev) {
   return gitOut(cwd, ["ls-tree", "--name-only", `${rev}:${MIGRATIONS_DIR}`], { allowFail: true })
     .split("\n")
-    .filter((f) => /^\d{4}_.+\.sql$/.test(f));
+    .filter((f) => MIGRATION_NAME_RE.test(f));
+}
+
+/** Full paths of the numbered snapshots under meta/ at `rev`. */
+export function listSnapshotPaths(cwd, rev) {
+  return gitOut(cwd, ["ls-tree", "-r", "--name-only", rev, "--", META], { allowFail: true })
+    .split("\n")
+    .filter((p) => MIGRATION_SNAPSHOT_RE.test(p));
 }
 
 /**
@@ -59,6 +68,30 @@ export function mergeJournal(masterJournalText, theirsJournalText, plan) {
   return `${JSON.stringify({ ...ours, entries }, null, 2)}\n`;
 }
 
+/**
+ * What settling a merge leaves, as a pure function of the two sides (no git, no files). `settleMigrations` (the
+ * builder) applies exactly this, and the merge gate recomputes it from git objects and compares (TECH-11383), so the
+ * two cannot drift apart. Inputs: the migration file names at the merge base, the fork side (`master`) and upstream's
+ * side (`theirs`); the numbered snapshot paths of the fork side; the set of snapshot paths upstream has.
+ * Returns { plan, snapshots: [{ path, from: "fork" | "upstream", source }] } with `snapshots` the final, pruned set
+ * in order: `from: "fork"` entries are the fork's own file at `path`, an `upstream` entry is upstream's file at `source`.
+ */
+export function deriveSettlement({ baseNames, masterNames, theirsNames, masterSnapshots, theirsSnapshots }) {
+  const known = new Set([...baseNames, ...masterNames]);
+  const plan = planRenumber(masterNames, theirsNames.filter((n) => !known.has(n)));
+  const entries = new Map(masterSnapshots.map((path) => [path, { path, from: "fork", source: path }]));
+  if (plan.length > 0) {
+    const last = plan[plan.length - 1];
+    const source = `${META}/${last.from.slice(0, 4)}_snapshot.json`;
+    if (theirsSnapshots.has(source)) {
+      const path = `${META}/${last.to.slice(0, 4)}_snapshot.json`;
+      entries.set(path, { path, from: "upstream", source });
+    }
+  }
+  const sorted = [...entries.keys()].sort();
+  return { plan, snapshots: sorted.slice(Math.max(0, sorted.length - KEEP_SNAPSHOTS)).map((path) => entries.get(path)) };
+}
+
 const show = (cwd, rev, path) => git(cwd, ["show", `${rev}:${path}`], { allowFail: true });
 
 /**
@@ -69,10 +102,13 @@ const show = (cwd, rev, path) => git(cwd, ["show", `${rev}:${path}`], { allowFai
  */
 export function settleMigrations(cwd, { master, base, theirs }) {
   const actions = [];
-  const masterNames = listMigrationNames(cwd, master);
-  const known = new Set([...listMigrationNames(cwd, base), ...masterNames]);
-  const added = listMigrationNames(cwd, theirs).filter((n) => !known.has(n));
-  const plan = planRenumber(masterNames, added);
+  const { plan, snapshots } = deriveSettlement({
+    baseNames: listMigrationNames(cwd, base),
+    masterNames: listMigrationNames(cwd, master),
+    theirsNames: listMigrationNames(cwd, theirs),
+    masterSnapshots: listSnapshotPaths(cwd, master),
+    theirsSnapshots: new Set(listSnapshotPaths(cwd, theirs)),
+  });
 
   for (const { from, to } of plan) {
     if (from === to) continue;
@@ -90,25 +126,21 @@ export function settleMigrations(cwd, { master, base, theirs }) {
     actions.push("journal: fork copy (upstream added no migration)");
   }
 
-  // Snapshots: start from the fork's set, then bring in upstream's newest added snapshot under its new number.
+  // Snapshots: exactly the set `deriveSettlement` names. The fork's files come back from the fork, upstream's newest
+  // added snapshot comes in under its new number, and every other numbered snapshot is dropped.
+  const wanted = new Set(snapshots.map((s) => s.path));
   const inIndex = gitOut(cwd, ["ls-files", "--", META]).split("\n").filter((p) => MIGRATION_SNAPSHOT_RE.test(p));
-  const masterSnaps = new Set(
-    gitOut(cwd, ["ls-tree", "-r", "--name-only", master, "--", META]).split("\n").filter((p) => MIGRATION_SNAPSHOT_RE.test(p)),
-  );
-  for (const p of inIndex) if (!masterSnaps.has(p)) git(cwd, ["rm", "-f", "-q", "--", p]);
-  for (const p of masterSnaps) git(cwd, ["checkout", master, "--", p]);
-  if (plan.length > 0) {
-    const last = plan[plan.length - 1];
-    const source = `${META}/${last.from.slice(0, 4)}_snapshot.json`;
-    const snap = show(cwd, theirs, source);
-    if (snap.status === 0) {
-      const target = `${META}/${last.to.slice(0, 4)}_snapshot.json`;
-      writeFileSync(join(cwd, target), snap.stdout);
-      git(cwd, ["add", "--", target]);
-      actions.push(`snapshot: upstream's ${source.split("/").pop()} carried as ${target.split("/").pop()} (upstream's schema only: confirm with the db generator)`);
+  for (const p of inIndex) if (!wanted.has(p)) git(cwd, ["rm", "-f", "-q", "--", p]);
+  for (const s of snapshots) {
+    if (s.from === "fork") {
+      git(cwd, ["checkout", master, "--", s.path]);
+      continue;
     }
+    const snap = show(cwd, theirs, s.source);
+    if (snap.status !== 0) throw new Error(`cannot read upstream's ${s.source}`);
+    writeFileSync(join(cwd, s.path), snap.stdout);
+    git(cwd, ["add", "--", s.path]);
+    actions.push(`snapshot: upstream's ${s.source.split("/").pop()} carried as ${s.path.split("/").pop()} (upstream's schema only: confirm with the db generator)`);
   }
-  const snaps = gitOut(cwd, ["ls-files", "--", META]).split("\n").filter((p) => MIGRATION_SNAPSHOT_RE.test(p)).sort();
-  for (const p of snaps.slice(0, Math.max(0, snaps.length - KEEP_SNAPSHOTS))) git(cwd, ["rm", "-f", "-q", "--", p]);
   return { plan, actions };
 }

@@ -226,7 +226,7 @@ def run(
         # The shape verdict was computed for another commit: it says nothing about this head.
         print("::notice::sync shape was computed for a different head; ignoring it")
         sync = sync_gate.UNAVAILABLE
-    sync_empty = sync.state == "sync" and sync.empty
+    sync_empty = sync.state == "sync" and sync.empty and sync.mechanical_ok
     initial_labels = [l.get("name") for l in (live.get("labels") or []) if isinstance(l, dict) and isinstance(l.get("name"), str)]
 
     try:
@@ -260,6 +260,16 @@ def run(
             # Any ordinary round recorded for this head (APPROVE, BLOCKING, running, malformed) decides alone, also for
             # a sync-shaped head: a BLOCKING review is never bypassed by the sync paths below.
             return result
+        if not sync.mechanical_ok:
+            # TECH-11383: a lockfile, migration, journal or snapshot failed its re-derivation, or a generated file is
+            # present (the gate cannot run generators). Neither sync path is open: not the empty one, not a supplied
+            # diff, whatever Argus approved. Not a failure of the PR: an ordinary full-diff review still decides.
+            return argus_verdict.ArgusResult(
+                "pending",
+                "MECHANICAL_NOT_VERIFIED",
+                f"{sha[:7]} is a sync PR, but its mechanical paths did not verify ({sync.mechanical_reason or 'unspecified'}); "
+                "the sync approval paths are closed. It needs a full-diff review or a person.",
+            )
         if sync_empty:
             # No ordinary round, and a merge-only head whose recomputed resolution diff is byte-for-byte empty (clean
             # merges, no fix commits): nothing of ours is left to review, so no review is required. The shape and the

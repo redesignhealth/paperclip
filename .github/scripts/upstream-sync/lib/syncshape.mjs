@@ -26,6 +26,7 @@
 // is B at the time it builds). It reads git objects only: no checkout, no PR code is executed, and git is run with a
 // hardened environment (see withHardenedGit).
 import { git, gitOut, revParse } from "./git.mjs";
+import { verifyMechanical } from "./mechanicalverify.mjs";
 import { buildResolutionDiff, emptyDocument } from "./resolutiondiff.mjs";
 
 export const UPSTREAM_URL = "https://github.com/paperclipai/paperclip.git";
@@ -92,7 +93,8 @@ const notSync = (head, reason) => ({ state: "not-sync", head, reason });
 /**
  * Judge the shape of `head` and, when it is sync-shaped, recompute its resolution diff.
  * Returns { state: "not-sync", head, reason } or { state: "sync", head, base, merges, fix_commits, digest, empty,
- * within_limits }. Throws on any tool error: an error is never a "not sync" and never a digest.
+ * within_limits, mechanical_ok, mechanical_reason? } (`mechanical_ok` false: a lockfile, migration, journal or snapshot
+ * failed its check, or a generated file is present; see lib/mechanicalverify.mjs). Throws on any tool error: an error is never a "not sync" and never a digest.
  * `masterRef` / `upstreamRef` are full ref names in the scratch repository; `ensureUpstream()` (optional) is called
  * only once a chain with a merge is found, so an ordinary PR never pays for the upstream fetch.
  */
@@ -134,7 +136,12 @@ export function judgeSync(cwd, { head, masterRef, upstreamRef, ensureUpstream = 
     if (!isAncestor(cwd, m.parents[1], upstream)) return notSync(head, "SECOND_PARENT_NOT_ON_UPSTREAM");
   }
 
-  const result = withHardenedGit(base, () => buildResolutionDiff(cwd, { head, base }));
+  // The mechanical paths are verified in the same hardened scope, from the same objects (TECH-11383).
+  const { result, mechanical } = withHardenedGit(base, () => {
+    const collected = [];
+    const built = buildResolutionDiff(cwd, { head, base }, collected);
+    return { result: built, mechanical: verifyMechanical(cwd, collected) };
+  });
   if (result.head !== head || result.base !== base || result.commits !== chain.length) {
     throw new Error("internal: the recomputed document does not describe the judged chain");
   }
@@ -149,5 +156,7 @@ export function judgeSync(cwd, { head, masterRef, upstreamRef, ensureUpstream = 
     digest: result.digest,
     empty,
     within_limits: result.within_limits,
+    mechanical_ok: mechanical.ok,
+    ...(mechanical.ok ? {} : { mechanical_reason: mechanical.reason }),
   };
 }

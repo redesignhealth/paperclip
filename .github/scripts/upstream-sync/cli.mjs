@@ -14,6 +14,7 @@ const COMMANDS = {
   "resolution-diff": () => import("./commands/resolution-diff.mjs"),
   submit: () => import("./commands/submit.mjs"),
   "gate-verify": () => import("./commands/gate-verify.mjs"),
+  "verify-generated": () => import("./commands/verify-generated.mjs"),
 };
 
 export async function main(argv, io = {}) {

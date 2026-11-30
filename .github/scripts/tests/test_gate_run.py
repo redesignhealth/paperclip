@@ -506,8 +506,8 @@ class SuppliedDiffCommentTests(unittest.TestCase):
 
 
 SDIG = "sha256:" + "d" * 64
-SYNC = sg.SyncShape("sync", head=SHA, digest=SDIG, empty=False)
-SYNC_EMPTY = sg.SyncShape("sync", head=SHA, digest=SDIG, empty=True)
+SYNC = sg.SyncShape("sync", head=SHA, digest=SDIG, empty=False, mechanical_ok=True)
+SYNC_EMPTY = sg.SyncShape("sync", head=SHA, digest=SDIG, empty=True, mechanical_ok=True)
 NOT_SYNC = sg.SyncShape("not-sync", head=SHA, reason="NO_MERGE")
 NO_ROUND = av.ArgusResult("pending", "MISSING_REVIEW", "none")
 SUP_OK = av.ArgusResult("approve", "SUPPLIED_DIFF_APPROVE", "ok", supplied_diff=av.SuppliedDiff(SDIG, "round-1", "unavailable"))
@@ -595,6 +595,61 @@ class SyncGateTests(unittest.TestCase):
         for _, _, body in h.app.writes:
             if isinstance(body, dict) and body.get("conclusion"):
                 self.assertEqual(body["conclusion"], "cancelled")
+
+
+SYNC_BAD = sg.SyncShape("sync", head=SHA, digest=SDIG, empty=False, mechanical_ok=False, mechanical_reason="LOCKFILE_CHANGED")
+SYNC_EMPTY_BAD = sg.SyncShape("sync", head=SHA, digest=SDIG, empty=True, mechanical_ok=False, mechanical_reason="MIGRATION_MISMATCH")
+
+
+class MechanicalGateTests(unittest.TestCase):
+    """TECH-11383: a mechanical failure closes both sync paths and nothing else."""
+
+    def assert_not_approved(self, h):
+        self.assertNotIn(("completed", "success"), h.app.conclusions().values())
+        self.assertEqual(h.posts("/issues/7/comments"), [])
+        self.assertEqual(h.posts("/reviews"), [])
+
+    def test_supplied_diff_path_is_closed_even_with_a_matching_approval(self):
+        h = Harness(argus=(NO_ROUND,), sync=SYNC_BAD, supplied=SUP_OK)
+        h.run()
+        self.assertEqual(h.supplied_calls, [])  # never even consulted
+        self.assert_not_approved(h)
+
+    def test_empty_diff_path_is_closed(self):
+        h = Harness(argus=(NO_ROUND,), sync=SYNC_EMPTY_BAD)
+        h.run()
+        self.assert_not_approved(h)
+        self.assertEqual(h.supplied_calls, [])
+
+    def test_a_bad_empty_shape_with_a_default_constructed_flag_is_closed(self):
+        h = Harness(argus=(NO_ROUND,), sync=sg.SyncShape("sync", head=SHA, digest=SDIG, empty=True))
+        h.run()
+        self.assert_not_approved(h)
+
+    def test_the_pending_state_is_not_a_failure(self):
+        h = Harness(argus=(NO_ROUND,), sync=SYNC_BAD, supplied=SUP_OK)
+        h.run()
+        self.assertNotIn(("completed", "failure"), h.app.conclusions().values())
+
+    def test_an_ordinary_approve_is_unaffected(self):
+        for sync in (SYNC_BAD, SYNC_EMPTY_BAD):
+            with self.subTest(empty=sync.empty):
+                h = Harness(sync=sync)  # Argus approved the full diff
+                self.assertEqual(h.run(), 0)
+                self.assertEqual(h.app.conclusions()["argus-gate"], ("completed", "success"))
+                self.assertEqual(h.supplied_calls, [])
+
+    def test_a_blocking_round_still_decides_alone(self):
+        h = Harness(argus=(av.ArgusResult("blocking", "VERDICT_BLOCKING", "x"),), sync=SYNC_BAD, supplied=SUP_OK)
+        h.run()
+        self.assertEqual(h.app.conclusions()["argus-gate"], ("completed", "failure"))
+
+    def test_ordinary_and_unavailable_pr_paths_are_unchanged(self):
+        for sync in (NOT_SYNC, sg.UNAVAILABLE):
+            h = Harness(argus=(NO_ROUND,), sync=sync, supplied=SUP_OK)
+            h.run()
+            self.assertEqual(h.supplied_calls, [])
+            self.assert_not_approved(h)
 
 
 class MainSyncTests(unittest.TestCase):
