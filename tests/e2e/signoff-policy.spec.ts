@@ -141,6 +141,22 @@ async function invokeHeartbeat(
   agentId: string,
   issueId: string,
 ): Promise<string> {
+  // This agent's runs that exist before the wake. A deferred wake becomes a
+  // run only after the blocking run releases the lock, so until then the
+  // recent-runs list below holds only these earlier runs. The server may
+  // already have cancelled one of them when the issue moved to another stage
+  // (`lock_released_on_reassignment`). None of them is this wake's run.
+  const priorRunIds = new Set<string>();
+  const before = await getIssueRunLockState(board, issueId);
+  const priorRunsRes = await board.get(
+    `${BASE_URL}/api/companies/${before.companyId}/heartbeat-runs?agentId=${agentId}&limit=20`,
+  );
+  expect(priorRunsRes.ok()).toBe(true);
+  const priorRuns = await priorRunsRes.json();
+  for (const priorRun of Array.isArray(priorRuns) ? priorRuns : []) {
+    if (typeof priorRun.id === "string") priorRunIds.add(priorRun.id);
+  }
+
   const res = await board.post(`${BASE_URL}/api/agents/${agentId}/wakeup`, {
     data: {
       source: "on_demand",
@@ -239,7 +255,8 @@ async function invokeHeartbeat(
         if (
           typeof recentRun.id === "string" &&
           recentRun.agentId === agentId &&
-          (context.issueId === issueId || context.taskId === issueId)
+          (context.issueId === issueId || context.taskId === issueId) &&
+          !priorRunIds.has(recentRun.id)
         ) {
           return recentRun.id;
         }
