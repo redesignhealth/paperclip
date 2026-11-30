@@ -64,6 +64,7 @@ import {
   SECRETS,
   boardResponse,
   downstreamFetch,
+  nonCatalogCalls,
   ownershipResponse,
   clearBootProvisionerSnapshot,
   installBootProvisionerSnapshot,
@@ -798,7 +799,7 @@ describeEmbeddedPostgres("default MCP adversarial audit (TECH-7204)", () => {
     await sweepDefaultMcpSetups({ db, env, fetchImpl: fetchMock, now: clock.now });
     expect(fetchMock.calls.register).toHaveLength(1);
     expect(fetchMock.calls.mint).toHaveLength(1);
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(nonCatalogCalls(fetchMock)).toHaveLength(5);
   });
 
   it("while the provisioner is unconfigured the entry retries past the bounded budget but stays visibly pending (never a silent stop), and the next sweep after configuration reaches ready", async () => {
@@ -885,7 +886,7 @@ describeEmbeddedPostgres("default MCP adversarial audit (TECH-7204)", () => {
     clockA.advance(PAST_BACKOFF_MS);
     await runDefaultMcpSetupForAgent({ db, env: provisionerEnv(), fetchImpl: fetchA, now: clockA.now }, { companyId, agentId: agentA.id });
     expect(fetchA.calls.register).toHaveLength(1);
-    expect(fetchA).toHaveBeenCalledTimes(4);
+    expect(nonCatalogCalls(fetchA)).toHaveLength(4);
 
     // (b) mint response lost (HTTP 500): mint_unknown is terminal; the captured board UUID stays; no rotation.
     const agentB = await createAgent(companyId, { ownerUserId: ownerId });
@@ -901,7 +902,7 @@ describeEmbeddedPostgres("default MCP adversarial audit (TECH-7204)", () => {
     await runDefaultMcpSetupForAgent({ db, env: provisionerEnv(), fetchImpl: fetchB, now: clockB.now }, { companyId, agentId: agentB.id });
     expect(fetchB.calls.register).toHaveLength(1); // identity frozen, never re-registered
     expect(fetchB.calls.mint).toHaveLength(1);
-    expect(fetchB).toHaveBeenCalledTimes(5); // no second mint, no rotation
+    expect(nonCatalogCalls(fetchB)).toHaveLength(5); // no second mint, no rotation
 
     // (c) LIVE crash window: the downstream hangs mid-POST after the durable pre-call checkpoint.
     // Agent creation must resolve before the hanging call; a stale-lease takeover on any instance
@@ -980,7 +981,7 @@ describeEmbeddedPostgres("default MCP adversarial audit (TECH-7204)", () => {
     clockD.advance(PAST_BACKOFF_MS);
     await runDefaultMcpSetupForAgent({ db, env: provisionerEnv(), fetchImpl: fetchD, now: clockD.now }, { companyId, agentId: agentD.id });
     expect(fetchD.calls.register).toHaveLength(1);
-    expect(fetchD).toHaveBeenCalledTimes(4); // a definitive denial is never rescheduled
+    expect(nonCatalogCalls(fetchD)).toHaveLength(4); // a definitive denial is never rescheduled
   });
 
   // -------------------------------------------------------------------------

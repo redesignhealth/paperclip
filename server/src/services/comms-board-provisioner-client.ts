@@ -1125,7 +1125,7 @@ export async function archiveCatalogAgentForPaperclipAgent(
 export type SyncCatalogCommsSubOutcome =
   | { outcome: "synced" | "already" }
   | Extract<CatalogFailure, { outcome: "not_applicable" }>
-  | { outcome: "failed"; reason: "registry_failed" | "catalog_ambiguous" | "catalog_mismatch" | "catalog_conflict" };
+  | { outcome: "failed"; reason: "registry_failed" | "catalog_ambiguous" | "catalog_mismatch" | "catalog_conflict" | "catalog_write_refused" };
 
 /**
  * Points the catalog agent's active `comms_sub` binding at the agent's current board sub
@@ -1157,6 +1157,8 @@ export async function syncCatalogCommsSubForPaperclipAgent(
   if (put.status === 409) return { outcome: "failed", reason: "catalog_conflict" };
   // 422 here means the registry rejected our own value (blank or unknown type): a bug, not a skip.
   if (put.status === 422) return { outcome: "failed", reason: "registry_failed" };
+  // The lookup already worked, so a 404/401/403 here is a config fault (route missing or scope not minted), not a skip.
+  if (put.status === 404 || put.status === 401 || put.status === 403) return { outcome: "failed", reason: "catalog_write_refused" };
   const refusal = client.refused(put.status);
   if (refusal) return refusal;
   return { outcome: wasCurrent ? "already" : "synced" };

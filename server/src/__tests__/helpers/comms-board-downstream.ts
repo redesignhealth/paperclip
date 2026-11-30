@@ -139,6 +139,8 @@ export function downstreamFetch(
       const response = await (opts.mint ? opts.mint(body.sub) : ownershipResponse(body.sub));
       return echoRequestOwner(response, body.owner_email);
     }
+    // The best-effort catalog comms_sub sync runs un-awaited after setup; answer "catalog off" so it is a quiet no-op.
+    if (url.startsWith(`${OWNERSHIP_URL}/catalog/`)) return new Response(null, { status: 404 });
     throw new Error(`unexpected url ${url}`);
   });
   return Object.assign(fn, { calls });
@@ -155,4 +157,9 @@ async function echoRequestOwner(response: Response, ownerEmail: string): Promise
   } catch {
     return new Response(text, { status: response.status, headers: response.headers });
   }
+}
+
+/** Fetch calls excluding the un-awaited catalog sync, whose timing is not part of the setup result. */
+export function nonCatalogCalls(fn: { mock: { calls: unknown[][] } }): unknown[][] {
+  return fn.mock.calls.filter(([url]) => !String(url).includes("/catalog/"));
 }

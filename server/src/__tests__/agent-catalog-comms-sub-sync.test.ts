@@ -67,7 +67,8 @@ describe("syncCatalogCommsSubForPaperclipAgent", () => {
   it.each([
     ["catalog off (404)", [json(404)], { outcome: "not_applicable", reason: "catalog_off" }],
     ["lookup scope missing (403)", [json(403)], { outcome: "not_applicable", reason: "catalog_rejected" }],
-    ["put scope missing (403)", [page(SUB), json(403)], { outcome: "not_applicable", reason: "catalog_rejected" }],
+    ["put scope missing (403)", [page(SUB), json(403)], { outcome: "failed", reason: "catalog_write_refused" }],
+    ["put route missing (404)", [page(SUB), json(404)], { outcome: "failed", reason: "catalog_write_refused" }],
     ["unknown agent", [json(200, { data: [], has_more: false })], { outcome: "not_applicable", reason: "catalog_agent_unknown" }],
     ["sub held by another agent (409)", [page(SUB), json(409)], { outcome: "failed", reason: "catalog_conflict" }],
     ["blank or unknown rejected (422)", [page(SUB), json(422)], { outcome: "failed", reason: "registry_failed" }],
