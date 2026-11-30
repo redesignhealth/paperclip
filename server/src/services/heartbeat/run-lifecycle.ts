@@ -83,6 +83,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
+import { logRunPhaseTimings } from "./run-phase-timings.js";
 import { publishLiveEvent } from "../live-events.js";
 import {
   appendHeartbeatRunEvent,
@@ -1091,6 +1092,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       });
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
+      if (isHeartbeatRunTerminalStatus(updated.status) && previousStatus?.status !== updated.status) await logRunPhaseTimings(db, updated);
     }
 
     return updated;
@@ -1215,6 +1217,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       });
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
+      if (isHeartbeatRunTerminalStatus(updated.status) && previousStatus?.status !== updated.status) await logRunPhaseTimings(db, updated);
       return { run: updated, updated: true as const };
     }
 

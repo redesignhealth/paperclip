@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns } from "@paperclipai/db";
 
@@ -80,24 +80,88 @@ function isNewer(a: LatestRun, b: LatestRun) {
   return a.id > b.id;
 }
 
+// Branch queries over the two index-usable shapes. `row` selects the full
+// heartbeat_runs row instead of the projection. Both variants return one row.
+function selectBranch(db: Db, conditions: SQL[], row: boolean) {
+  return (row
+    ? db.select().from(heartbeatRuns).where(and(...conditions)).orderBy(latestRunOrder).limit(1)
+    : buildLatestIssueRunQuery(db, conditions)) as Promise<LatestRun[]>;
+}
+
+// `issueFilter` adds the snapshot test to the main branch and the native-issue
+// test to both; see getLatestIssueRunRow.
 async function selectLatestIssueRun(
   db: Db,
   companyId: string,
   issueId: string,
   extra: SQL[] = [],
+  variant: { row?: boolean; strictSnapshot?: boolean } = {},
 ) {
   // issue_id and the snapshot's issueId are stored lowercase; match both branches on that.
   if (UUID_RE.test(issueId)) issueId = issueId.toLowerCase(); // non-uuid keys (e.g. PAP-1) stay as given
   const main = issueMainConditions(companyId, issueId);
+  const strict = variant.strictSnapshot ?? false;
+  const mainExtra = strict ? [snapshotIssueCondition(issueId), nativeIssueCondition(issueId), ...extra] : extra;
+  const fallbackExtra = strict ? [nativeIssueCondition(issueId), ...extra] : extra;
+  const row = variant.row ?? false;
   const [mainRows, fallbackRows] = await Promise.all([
-    main ? buildLatestIssueRunQuery(db, [...main, ...extra]) : Promise.resolve([] as LatestRun[]),
-    buildLatestIssueRunQuery(db, [...issueFallbackConditions(companyId, issueId), ...extra]),
+    main ? selectBranch(db, [...main, ...mainExtra], row) : Promise.resolve([] as LatestRun[]),
+    selectBranch(db, [...issueFallbackConditions(companyId, issueId), ...fallbackExtra], row),
   ]);
   const a = mainRows[0];
   const b = fallbackRows[0];
   if (!a) return b ?? null;
   if (!b) return a;
   return isNewer(b, a) ? b : a;
+}
+
+function snapshotIssueCondition(issueId: string): SQL {
+  return sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`;
+}
+
+// A native_issue_id test written with leakproof operators only (uuid = uuid,
+// IS NULL). A non-uuid key can never equal a uuid, so only the IS NULL arm stays.
+function nativeIssueCondition(issueId: string): SQL {
+  return UUID_RE.test(issueId)
+    ? or(isNull(heartbeatRuns.nativeIssueId), sql`${heartbeatRuns.nativeIssueId} = ${issueId}::uuid`)!
+    : isNull(heartbeatRuns.nativeIssueId);
+}
+
+/**
+ * Full run row for the stranded-queue sweep. It replaces
+ *   context_snapshot ->> 'issueId' = $2
+ *   AND (native_issue_id IS NULL OR native_issue_id::text = $2)
+ * whose jsonb test and uuid::text cast are not leakproof, so under forced RLS
+ * it scanned every run of the company.
+ *
+ * Semantics: a run counts for an issue when its snapshot names the issue AND it
+ * is not natively bound to another issue AND its issue_id is that issue or NULL.
+ * The issue_id equality / IS NULL is the index condition; the snapshot test is
+ * only a residual filter on the few rows the index returns. The one old-result
+ * case this drops is a run whose issue_id is a DIFFERENT issue than its snapshot
+ * issueId: issue_id is the trigger-maintained, immutable binding (migration
+ * 0313), so such a run belongs to that other issue. Prod has none of those.
+ */
+export function getLatestIssueRunRow(db: Db, companyId: string, issueId: string) {
+  return selectLatestIssueRun(db, companyId, issueId, [], { row: true, strictSnapshot: true }) as Promise<
+    typeof heartbeatRuns.$inferSelect | null
+  >;
+}
+
+// Exported so tests can EXPLAIN the exact production queries.
+export function issueRowMainConditions(companyId: string, issueId: string): SQL[] | null {
+  if (UUID_RE.test(issueId)) issueId = issueId.toLowerCase();
+  const main = issueMainConditions(companyId, issueId);
+  return main ? [...main, snapshotIssueCondition(issueId), nativeIssueCondition(issueId)] : null;
+}
+
+export function issueRowFallbackConditions(companyId: string, issueId: string): SQL[] {
+  if (UUID_RE.test(issueId)) issueId = issueId.toLowerCase();
+  return [...issueFallbackConditions(companyId, issueId), nativeIssueCondition(issueId)];
+}
+
+export function buildLatestIssueRunRowQuery(db: Db, conditions: SQL[]) {
+  return db.select().from(heartbeatRuns).where(and(...conditions)).orderBy(latestRunOrder).limit(1);
 }
 
 export function getLatestIssueRun(db: Db, companyId: string, issueId: string) {

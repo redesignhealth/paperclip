@@ -1,5 +1,5 @@
 {
-  "id": "b95ed42b-eba2-48e9-a7b3-135434ea4139",
+  "id": "595e6c17-ad27-4108-be1a-5a0fa454c52d",
   "prevId": "65200396-22e3-4fe7-b9a2-3cd69fcf135a",
   "version": "7",
   "dialect": "postgresql",
@@ -3919,6 +3919,22 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_company_active_idx": {
+          "name": "agent_wakeup_requests_company_active_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"status\" IN ('queued', 'claimed', 'deferred_issue_execution')",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -42355,71 +42371,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "issues_company_execution_run_idx": {
-          "name": "issues_company_execution_run_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "execution_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"issues\".\"execution_run_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "issues_company_checkout_run_idx": {
-          "name": "issues_company_checkout_run_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "checkout_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"issues\".\"checkout_run_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "issues_company_issue_number_idx": {
-          "name": "issues_company_issue_number_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "issue_number",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": true,
           "method": "btree",
           "with": {}
         },
