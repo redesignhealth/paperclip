@@ -368,6 +368,11 @@ class FactoryAutoMergeWiringTests(unittest.TestCase):
         self.assertIn("vars.FACTORY_SYNC_AUTO_MERGE_ENABLED == 'true'", cond)
         self.assertIn("vars.FACTORY_AUTO_MERGE_DISABLED != 'true'", cond)
 
+    def test_the_file_list_shortcut_needs_the_sync_switch(self):
+        # With the switch off a head is never treated as sync-shaped: the file list is fetched and the hold list and
+        # the 3000-file guard apply, even if facts from an earlier job are still present.
+        self.assertIn("const syncShaped = syncEnabled && record?.state === 'sync' && record?.head === sha;", self.text)
+
     def test_merge_tolerates_a_skipped_inspect_only_with_the_switch_off_and_never_a_failed_one(self):
         job = self.jobs["merge"]
         self.assertEqual(job["needs"], "inspect")

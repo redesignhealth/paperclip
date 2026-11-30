@@ -201,7 +201,7 @@ jobs:
                 const record = Object.hasOwn(facts, String(c.number)) ? facts[String(c.number)] : undefined;
                 // A sync-shaped head is decided on its resolution diff, not on the full file list (which holds all of
                 // upstream's changes and can exceed what the API lists), so the list is neither fetched nor needed.
-                const syncShaped = record?.state === 'sync' && record?.head === sha;
+                const syncShaped = syncEnabled && record?.state === 'sync' && record?.head === sha;
                 if (!syncShaped && pr.changed_files >= 3000) { core.warning(`PR #${c.number}: ${pr.changed_files} files, file list may be truncated; leaving for a person`); continue; }
                 const files = syncShaped ? [] : (await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: c.number, per_page: 100 })).flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
                 const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
