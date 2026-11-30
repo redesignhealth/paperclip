@@ -9,7 +9,7 @@
  * `payload.boardProposal`); an agent can never resolve it (governed, human-only); only the agent's verified owner can
  * decide; the decider is recorded here because the board redacts it; no token or email is logged.
  */
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { agents, authUsers, boardProposalLinks, companyMemberships, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { IssueThreadInteraction } from "@paperclipai/shared";
@@ -26,6 +26,13 @@ import {
 import { readDefaultMcpState } from "./default-mcp-spec.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+
+/** A conversation being viewed refreshes its pending links at most this often. */
+export const BOARD_PROPOSAL_VIEW_REFRESH_MS = 15_000;
+/** Slow reconcile: a pending link nobody has been looking at is re-read this often, a bounded batch at a time. */
+export const BOARD_PROPOSAL_RECONCILE_MS = 10 * 60_000;
+const RECONCILE_BATCH = 50;
+const VIEW_REFRESH_BATCH = 20;
 
 /** Cards older than this are greyed out in the UI and refused here. */
 export const BOARD_PROPOSAL_CARD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -317,7 +324,63 @@ export function boardProposalLinksService(
     return getInteraction(input.interactionId);
   }
 
-  return { recordSubmit, decide, applyBoardStatus, enabled, getClient };
+  /** Reads the board for these links and settles or refreshes the cards. A board that cannot be read changes nothing. */
+  async function refreshLinks(rows: LinkRow[]): Promise<number> {
+    if (rows.length === 0) return 0;
+    const client = getClient();
+    if (!client) return 0;
+    const views = await client.readProposals(rows.map((row) => row.proposalId));
+    if (!views) return 0;
+    const byId = new Map(views.map((view) => [view.proposalId, view]));
+    let changed = 0;
+    for (const row of rows) {
+      const view = byId.get(row.proposalId);
+      if (!view) continue;
+      await applyBoardStatus(row, view.status, view);
+      changed += 1;
+    }
+    return changed;
+  }
+
+  /**
+   * Claims pending links (stamping last_checked_at first, so concurrent viewers and the sweep do not read the same
+   * link twice) and refreshes them. `where` narrows which links; `olderThan` is the minimum age of the last check.
+   */
+  async function claimAndRefresh(where: ReturnType<typeof and>, olderThan: number, limit: number): Promise<number> {
+    const cutoff = new Date(now().getTime() - olderThan);
+    const stale = or(isNull(boardProposalLinks.lastCheckedAt), lt(boardProposalLinks.lastCheckedAt, cutoff));
+    const ids = await db
+      .select({ id: boardProposalLinks.id })
+      .from(boardProposalLinks)
+      .where(and(eq(boardProposalLinks.status, "pending"), stale, where))
+      .orderBy(asc(boardProposalLinks.lastCheckedAt))
+      .limit(limit);
+    if (ids.length === 0) return 0;
+    const claimed = await db
+      .update(boardProposalLinks)
+      .set({ lastCheckedAt: now() })
+      .where(and(inArray(boardProposalLinks.id, ids.map((row) => row.id)), eq(boardProposalLinks.status, "pending"), stale))
+      .returning();
+    return refreshLinks(claimed);
+  }
+
+  /** On-read refresh for a conversation that is being viewed. Cheap when nothing is pending. */
+  async function refreshForIssue(companyId: string, issueId: string): Promise<number> {
+    if (!(await enabled())) return 0;
+    return claimAndRefresh(and(eq(boardProposalLinks.companyId, companyId), eq(boardProposalLinks.issueId, issueId)), BOARD_PROPOSAL_VIEW_REFRESH_MS, VIEW_REFRESH_BATCH);
+  }
+
+  let lastReconcileAt = 0;
+  /** Slow reconcile for conversations nobody is viewing. Self-throttled, so a scheduler may call it every tick. */
+  async function reconcile(): Promise<number> {
+    const at = now().getTime();
+    if (at - lastReconcileAt < BOARD_PROPOSAL_RECONCILE_MS / 2) return 0;
+    lastReconcileAt = at;
+    if (!(await enabled())) return 0;
+    return claimAndRefresh(sql`true`, BOARD_PROPOSAL_RECONCILE_MS, RECONCILE_BATCH);
+  }
+
+  return { recordSubmit, decide, applyBoardStatus, refreshForIssue, reconcile, enabled, getClient };
 }
 
 export type BoardProposalLinksService = ReturnType<typeof boardProposalLinksService>;

@@ -105,6 +105,7 @@ function defaultExperimentalSettings(): InstanceExperimentalSettingsPayload {
     enableBetaSkills: false,
     enableSummaries: false,
     enableStatusCards: false,
+    enableBoardProposalCards: false,
     enableDecisions: false,
     enableFastResponses: false,
     enableGoalsSidebarLink: false,

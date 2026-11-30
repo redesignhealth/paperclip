@@ -1,5 +1,6 @@
 // Must stay the first import: it captures the deployment-supplied platform default key
 // before any other module (config, dotenv loading) can read or overwrite the environment.
+import { boardProposalLinksService } from "./services/board-proposal-links.js";
 import "./bootstrap-platform-default-key.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
 import { skillSourceSyncService } from "./services/skill-source-sync.js";
@@ -1661,6 +1662,7 @@ async function startServerWithDatabaseTeardown(
 
   if (heartbeat) {
     const secretProposals = createSecretProposalsService(db as any);
+    const boardProposalLinks = boardProposalLinksService(db as any);
     const decisionExecutor = decisionService(db as any, decisionServiceOptions);
     const retentionExecutor = decisionRetentionService(db as any, {
       notifyOriginAgent: createDecisionRetentionNotifyOriginAgent(heartbeat.wakeup),
@@ -2097,6 +2099,9 @@ async function startServerWithDatabaseTeardown(
           .catch((err) => {
             logger.error({ err }, "periodic secret proposal expiry sweep failed");
           }));
+
+        // Slow reconcile of pending board proposal cards (self-throttled; a no-op with the flag off).
+        trackHeartbeatSchedulerWork(boardProposalLinks.reconcile().catch((err: unknown) => logger.error({ err }, "board proposal reconcile failed")));
 
         trackHeartbeatSchedulerWork(app.locals.toolGateway.sweepActionReviews().catch((err: unknown) => logger.error({ err }, "tool review recovery failed")));
         trackHeartbeatSchedulerWork(app.locals.toolGateway.cleanupExpiredSessions().catch((err: unknown) => logger.error({ err }, "gateway token cleanup failed")));

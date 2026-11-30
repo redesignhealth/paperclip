@@ -475,6 +475,16 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/accept`,
       data ?? {},
     ),
+  /** The owner's Approve or Reject on a comms-board proposal card. The digest is the one the card showed. */
+  decideBoardProposal: (
+    id: string,
+    interactionId: string,
+    data: { decision: "approve" | "reject"; contentDigest: string },
+  ) =>
+    api.post<IssueThreadInteraction>(
+      `/issues/${id}/board-proposals/${interactionId}/decision`,
+      data,
+    ),
   rejectInteraction: (id: string, interactionId: string, reason?: string) =>
     api.post<IssueThreadInteraction>(
       `/issues/${id}/interactions/${interactionId}/reject`,

@@ -223,6 +223,7 @@ export function InstanceExperimentalSettings() {
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
   const enableSummaries = experimentalQuery.data?.enableSummaries === true;
   const enableStatusCards = experimentalQuery.data?.enableStatusCards === true;
+  const enableBoardProposalCards = experimentalQuery.data?.enableBoardProposalCards === true;
   const summariesManaged = managedKeys.enableSummaries?.managed === true;
   const statusCardsManaged = managedKeys.enableStatusCards?.managed === true;
   const statusCardsBlockedByManagedSummaries = summariesManaged && !enableSummaries;
@@ -327,6 +328,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableBetaSkills"
           managed={managedKeys.enableBetaSkills}
           ariaLabel="Toggle beta skills experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Board Proposal Cards"
+          description="Show comms-board proposals from an agent's own run as Approve and Reject cards in the conversation that raised them. Only the agent's owner can decide."
+          footnote="Needs the board's delegated-decision route and a service credential. Existing cards stay in their conversations when this is turned off."
+          checked={enableBoardProposalCards}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableBoardProposalCards: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableBoardProposalCards"
+          managed={managedKeys.enableBoardProposalCards}
+          ariaLabel="Toggle board proposal cards experimental setting"
         />
 
         <ExperimentalToggleCard

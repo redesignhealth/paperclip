@@ -67,4 +67,12 @@ describe("board proposal client", () => {
     expect(snapshotFromEnv({ PAPERCLIP_COMMS_BOARD_DECISION_TOKEN: "  t  " }).boardDecisionToken).toBe("t");
     expect(snapshotFromEnv({}).boardDecisionToken).toBeNull();
   });
+
+  it("reads proposals through the service read route, and answers null until the board has one", async () => {
+    const dict = { proposal_id: "a", kind: "linear_progress_update", status: "withdrawn", content_digest: "sha256:x", action: { action_type: "comment", target_id: "RED-1", comment: "c" } };
+    const ok = createBoardProposalClient({ config, fetchImpl: (async () => json(200, { proposals: [dict, { nope: true }] })) as never })!;
+    expect(await ok.readProposals(["a"])).toMatchObject([{ proposalId: "a", status: "withdrawn", contentDigest: "sha256:x" }]);
+    const missing = createBoardProposalClient({ config, fetchImpl: (async () => json(404, { error: "not_found" })) as never })!;
+    expect(await missing.readProposals(["a"])).toBeNull();
+  });
 });
