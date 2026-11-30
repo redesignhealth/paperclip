@@ -1,4 +1,4 @@
-import { and, eq, gte, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, gte, inArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns } from "@paperclipai/db";
 
@@ -124,4 +124,101 @@ export function getLatestIssueRunSince(
     eq(heartbeatRuns.agentId, agentId),
     or(gte(heartbeatRuns.createdAt, since), gte(heartbeatRuns.finishedAt, since))!,
   ]);
+}
+
+// ---------------------------------------------------------------------------
+// Batched lookup: the recovery sweep asks for the latest run of EVERY open
+// issue on every tick. One query pair per issue made the tick O(open issues)
+// round trips against heartbeat_runs; this answers a whole company's issues in
+// at most three statements while returning exactly what selectLatestIssueRun
+// returns per issue.
+//
+//  1. main:     unnest(uuid[]) CROSS JOIN LATERAL (... company_id = $1 AND
+//               issue_id = i.id ORDER BY created_at desc nulls last, id desc
+//               nulls last LIMIT 1) -- one descent of
+//               heartbeat_runs_company_issue_created_id_idx per issue, only
+//               leakproof quals (uuid = uuid), no company-wide filter. The
+//               array must stay uuid[] (no `::uuid` cast on the lateral
+//               column: a non-leakproof function over a Var would block the
+//               index condition under RLS).
+//  2. fallback: ONE scan of the partial null-issue_id index for the company
+//               with `context_snapshot ->> 'issueId' = ANY(...)` as a filter
+//               (only legacy rows live in that index), DISTINCT ON the
+//               snapshot issue id.
+//  3. the winning main rows are loaded by primary key with the same columns.
+// The per-issue winner is merged with isNewer, same as the single lookup.
+// ---------------------------------------------------------------------------
+const arrayOf = (values: string[], type: "uuid" | "text") =>
+  sql`array[${sql.join(values.map((v) => sql`${v}`), sql`, `)}]::${sql.raw(type)}[]`;
+
+// Exported so tests can EXPLAIN the exact production statements.
+export function batchMainWinnersSql(companyId: string, uuidIds: string[]) {
+  return sql`
+    select r.id as run_id, r.issue_id as issue_id
+    from unnest(${arrayOf(uuidIds, "uuid")}) as i(id)
+    cross join lateral (
+      select hr.id, hr.issue_id
+      from heartbeat_runs hr
+      where hr.company_id = ${companyId}::uuid and hr.issue_id = i.id
+      order by hr.created_at desc nulls last, hr.id desc nulls last
+      limit 1
+    ) r
+  `;
+}
+
+export function buildBatchFallbackQuery(db: Db, companyId: string, issueIds: string[]) {
+  const snapshotIssueId = sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
+  return db
+    .selectDistinctOn([snapshotIssueId], { ...latestRunColumns, snapshotIssueId })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.issueId} is null`,
+      sql`${snapshotIssueId} = any(${arrayOf(issueIds, "text")})`,
+    ))
+    .orderBy(snapshotIssueId, latestRunOrder);
+}
+
+/**
+ * Latest run per issue for one company. Keys are the issue ids as given
+ * (lowercased for uuids, so pass canonical ids); every requested id is present
+ * in the map, `null` when it has no run.
+ */
+export async function getLatestIssueRunsForIssues(
+  db: Db,
+  companyId: string,
+  issueIds: string[],
+): Promise<Map<string, LatestRun | null>> {
+  const unique = [...new Set(issueIds)];
+  const result = new Map<string, LatestRun | null>(unique.map((id) => [id, null]));
+  if (unique.length === 0) return result;
+
+  const uuidIds = [...new Set(unique.filter((id) => UUID_RE.test(id)).map((id) => id.toLowerCase()))];
+
+  const mainWinners = new Map<string, string>();
+  if (uuidIds.length > 0) {
+    const winners = await db.execute<{ run_id: string; issue_id: string }>(batchMainWinnersSql(companyId, uuidIds));
+    for (const w of winners) mainWinners.set(w.issue_id, w.run_id);
+  }
+
+  const mainRowsById = new Map<string, LatestRun>();
+  if (mainWinners.size > 0) {
+    const rows = await db
+      .select(latestRunColumns)
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, [...mainWinners.values()])));
+    for (const row of rows) mainRowsById.set(row.id, row);
+  }
+
+  const fallbackRows = await buildBatchFallbackQuery(db, companyId, unique);
+  const fallbackByIssue = new Map<string, LatestRun>();
+  for (const { snapshotIssueId: key, ...row } of fallbackRows) fallbackByIssue.set(key, row);
+
+  for (const id of unique) {
+    const mainId = mainWinners.get(id.toLowerCase());
+    const a = mainId ? mainRowsById.get(mainId) : undefined;
+    const b = fallbackByIssue.get(id);
+    result.set(id, !a ? (b ?? null) : !b ? a : isNewer(b, a) ? b : a);
+  }
+  return result;
 }

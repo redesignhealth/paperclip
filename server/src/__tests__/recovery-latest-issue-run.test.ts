@@ -8,8 +8,11 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import {
+  batchMainWinnersSql,
+  buildBatchFallbackQuery,
   buildLatestIssueRunQuery,
   getLatestIssueRun,
+  getLatestIssueRunsForIssues,
   getLatestIssueRunForAgent,
   getLatestIssueRunSince,
   issueFallbackConditions,
@@ -319,6 +322,63 @@ describeEmbeddedPostgres("recovery latest-issue-run lookups (RLS app role)", () 
       });
     }
 
+    it("batched lookup returns exactly what the per-issue lookup returns", async () => {
+      const ids = await ownerDb.execute(sql`select distinct issue_id from heartbeat_runs where company_id = ${companyId}::uuid and issue_id is not null limit 40`);
+      const issueIds = (((ids as unknown as { rows?: unknown[] }).rows ?? ids) as Array<{ issue_id: string }>).map((r) => r.issue_id);
+      const probe = [...issueIds, legacyIssue, "PAP-123", randomUUID()];
+      const batched = await getLatestIssueRunsForIssues(db, companyId, probe);
+      expect([...batched.keys()].sort()).toEqual([...new Set(probe)].sort());
+      for (const id of probe) {
+        expect(batched.get(id), id).toEqual(await getLatestIssueRun(db, companyId, id));
+      }
+      expect(batched.get(legacyIssue)).not.toBeNull();
+      expect(batched.get("PAP-123")).toBeNull();
+      // Tenant scoping: another company's id list finds nothing of this one.
+      const foreign = await getLatestIssueRunsForIssues(db, otherCompanyId, probe);
+      for (const id of issueIds) expect(foreign.get(id)).toBeNull();
+      expect((await getLatestIssueRunsForIssues(db, companyId, [])).size).toBe(0);
+    });
+
+    for (const bindTenant of [false, true]) {
+      const label = bindTenant ? "tenant variable bound" : "tenant variable unset";
+
+      it(`batched main lookup descends the issue index once per issue, with no company-wide filter (${label})`, async () => {
+        const ids = await ownerDb.execute(sql`select distinct issue_id from heartbeat_runs where company_id = ${companyId}::uuid and issue_id is not null limit 50`);
+        const issueIds = (((ids as unknown as { rows?: unknown[] }).rows ?? ids) as Array<{ issue_id: string }>).map((r) => r.issue_id);
+        const { sql: querySql, params } = (db as unknown as { dialect: { sqlToQuery: (q: unknown) => { sql: string; params: unknown[] } } })
+          .dialect.sqlToQuery(batchMainWinnersSql(companyId, issueIds));
+        const pg = postgres(appUrl, { max: 1, onnotice: () => {} });
+        try {
+          if (bindTenant) await pg`select set_config('app.current_company_id', ${companyId}, false)`;
+          const rows = await pg.unsafe(`explain (analyze, format json) ${querySql}`, params as never[]);
+          const nodes = flattenPlan(rows);
+          const types = nodes.map((n) => n["Node Type"]);
+          expect(types.filter((t) => t.includes("Seq Scan"))).toEqual([]);
+          const scan = nodes.find((n) => n["Index Name"] === "heartbeat_runs_company_issue_created_id_idx");
+          expect(scan, JSON.stringify(nodes, null, 1)).toBeDefined();
+          expect(scan!["Index Cond"]).toContain("issue_id");
+          expect(scan!["Index Cond"]).toContain("company_id");
+          // One index descent per requested issue (nested-loop inner side).
+          expect((scan as unknown as { "Actual Loops": number })["Actual Loops"]).toBe(issueIds.length);
+          expect(types).not.toContain("Sort");
+          for (const n of nodes) expect(n["Rows Removed by Filter"] ?? 0).toBe(0);
+        } finally {
+          await pg.end();
+        }
+      });
+
+      it(`batched fallback scans only the partial null-issue_id index (${label})`, async () => {
+        const { sql: querySql, params } = buildBatchFallbackQuery(db, companyId, [legacyIssue, randomUUID(), randomUUID()]).toSQL();
+        const nodes = await explain(querySql, params, bindTenant);
+        const types = nodes.map((n) => n["Node Type"]);
+        expect(types.filter((t) => t.includes("Seq Scan"))).toEqual([]);
+        const scan = nodes.find((n) => n["Index Name"] === "heartbeat_runs_company_null_issue_created_id_idx");
+        expect(scan, JSON.stringify(nodes, null, 1)).toBeDefined();
+        expect(scan!["Index Cond"]).toContain("company_id");
+        for (const n of nodes) expect(n["Rows Removed by Filter"] ?? 0).toBeLessThanOrEqual(25);
+      });
+    }
+
     it("regression: the old jsonb-expression shape gets NO index condition on the expression under RLS", async () => {
       // WHY the lookups no longer filter on `context_snapshot ->> 'issueId'`:
       // under row-level security the planner only turns a user qual into an
@@ -341,6 +401,60 @@ describeEmbeddedPostgres("recovery latest-issue-run lookups (RLS app role)", () 
       }
       expect(nodes.some((n) => (n.Filter ?? "").includes("issueId"))).toBe(true);
       expect(nodes.some((n) => (n["Rows Removed by Filter"] ?? 0) > 100)).toBe(true);
+    });
+  });
+
+  describe("sweep call volume", () => {
+    // Counts statements the helpers send through drizzle for ~300 open issues
+    // across 3 companies: the old shape is one main + one fallback statement
+    // per issue; the batched shape is a handful per company chunk.
+    function countStatements<T extends object>(target: T) {
+      const counter = { n: 0 };
+      const wrapped = new Proxy(target, {
+        get(t, prop, receiver) {
+          const value = Reflect.get(t, prop, receiver);
+          if (typeof value === "function" && ["select", "selectDistinctOn", "execute"].includes(String(prop))) {
+            return (...args: unknown[]) => { counter.n += 1; return (value as (...a: unknown[]) => unknown).apply(t, args); };
+          }
+          return value;
+        },
+      });
+      return { wrapped, counter };
+    }
+
+    it("replaces 2 statements per issue with 3 per company chunk and returns identical rows", async () => {
+      const perCompany = 100;
+      const companiesSeeded: Array<{ companyId: string; issueIds: string[] }> = [];
+      for (let c = 0; c < 3; c += 1) {
+        const { companyId, makeAgent } = await seedCompany();
+        const agentId = await makeAgent("A");
+        const issueIds = Array.from({ length: perCompany }, () => randomUUID());
+        await ownerDb.insert(issues).values(issueIds.map((id) => ({ id, companyId, title: "Open", status: "in_progress" })));
+        await ownerDb.insert(heartbeatRuns).values(issueIds.flatMap((issueId, i) =>
+          [0, 1, 2].map((k) => ({
+            id: randomUUID(), companyId, agentId, status: k === 2 ? "succeeded" : "failed", invocationSource: "manual",
+            createdAt: new Date(Date.UTC(2026, 0, 1 + k, 0, 0, i)), issueId,
+            contextSnapshot: { issueId },
+          }))));
+        companiesSeeded.push({ companyId, issueIds });
+      }
+
+      const before = countStatements(db);
+      const expected = new Map<string, unknown>();
+      for (const { companyId, issueIds } of companiesSeeded) {
+        for (const id of issueIds) expected.set(id, await getLatestIssueRun(before.wrapped, companyId, id));
+      }
+      const after = countStatements(db);
+      const CHUNK = 50;
+      for (const { companyId, issueIds } of companiesSeeded) {
+        for (let i = 0; i < issueIds.length; i += CHUNK) {
+          const got = await getLatestIssueRunsForIssues(after.wrapped, companyId, issueIds.slice(i, i + CHUNK));
+          for (const [id, run] of got) expect(run).toEqual(expected.get(id));
+        }
+      }
+      console.info(`latest-run statements per tick for 300 open issues: before=${before.counter.n} after=${after.counter.n}`);
+      expect(before.counter.n).toBe(600);
+      expect(after.counter.n).toBe(18);
     });
   });
 });

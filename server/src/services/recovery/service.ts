@@ -134,6 +134,7 @@ import {
   getLatestIssueRun as queryLatestIssueRun,
   getLatestIssueRunForAgent as queryLatestIssueRunForAgent,
   getLatestIssueRunSince as queryLatestIssueRunSince,
+  getLatestIssueRunsForIssues as queryLatestIssueRunsForIssues,
 } from "./latest-issue-run.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import {
@@ -4555,7 +4556,34 @@ export function recoveryService(
       }
     }
 
-    for (const issue of candidates) {
+    // Latest-run lookups for the sweep are batched: one lateral query per
+    // company and chunk instead of one query pair per candidate. Chunks are
+    // fetched lazily so a read is never staler than the previous
+    // LATEST_RUN_PREFETCH_CHUNK candidates' processing; issues that settle a
+    // conversation turn before the read (chat channels, agent conversations)
+    // keep a fresh per-issue read.
+    const LATEST_RUN_PREFETCH_CHUNK = 50;
+    const prefetchedLatestRuns = new Map<string, LatestIssueRun>();
+    const readLatestRunForSweep = async (issue: typeof issues.$inferSelect, fromIndex: number) => {
+      if (issue.conversationAgentId || issue.originKind === "chat_channel") {
+        return getLatestIssueRun(issue.companyId, issue.id);
+      }
+      if (!prefetchedLatestRuns.has(issue.id)) {
+        const chunk: string[] = [];
+        for (let i = fromIndex; i < candidates.length && chunk.length < LATEST_RUN_PREFETCH_CHUNK; i += 1) {
+          const c = candidates[i]!;
+          if (c.companyId !== issue.companyId || c.conversationAgentId || c.originKind === "chat_channel") continue;
+          if (!prefetchedLatestRuns.has(c.id)) chunk.push(c.id);
+        }
+        const fetched = await queryLatestIssueRunsForIssues(db, issue.companyId, chunk);
+        for (const [id, run] of fetched) prefetchedLatestRuns.set(id, run);
+      }
+      const hit = prefetchedLatestRuns.get(issue.id) ?? null;
+      prefetchedLatestRuns.delete(issue.id);
+      return hit;
+    };
+
+    for (const [candidateIndex, issue] of candidates.entries()) {
       if (issue.originKind === "chat_channel") {
         await settleSlackConversation(db, issue.companyId, issue.id);
         const [current] = await db.select({ externalConversationState: externalConversationStateSql() })
@@ -4607,7 +4635,7 @@ export function recoveryService(
         continue;
       }
 
-      let latestRun = await getLatestIssueRun(issue.companyId, issue.id);
+      let latestRun = await readLatestRunForSweep(issue, candidateIndex);
       // Terminal run/wake rows survive a restart even if finalization never
       // reached the escalation transaction. Retry that idempotent disposition
       // before the participant-only review branch can skip pathless reviews.
@@ -4757,7 +4785,11 @@ export function recoveryService(
 
       const participantLatestRunForRecovery =
         issue.status === "in_review" && participantAgentId
-          ? await getLatestIssueRunForAgent(
+          // The newest run overall IS the participant's newest run when it
+          // belongs to that participant: no second lookup needed.
+          ? latestRun?.agentId === participantAgentId
+            ? latestRun
+            : await getLatestIssueRunForAgent(
               issue.companyId,
               issue.id,
               participantAgentId,
