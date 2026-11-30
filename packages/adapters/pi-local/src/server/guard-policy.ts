@@ -5,7 +5,7 @@
  * (guard-extension.ts) that embeds this policy:
  *
  *   1. DENY  - always blocked (force-push, push to a default branch, terraform apply/destroy, secret paths,
- *              env/secret reads, PR merge). The message says it will never be approved.
+ *              env/secret reads, PR merge other than arming GitHub's auto-merge). The message says it will never be approved.
  *   2. ALLOW - the pre-approved list below.
  *   3. Everything else fails fast: the agent is told to stop, post a question on its Paperclip issue and end
  *      its turn. Nothing is ever auto-approved.
@@ -24,6 +24,12 @@ export interface PiGuardPolicy {
   allowedGit: string[];
   /** `gh <group> <action>` pairs; `*` allows every action in the group. `api` is read-only (GET) when listed. */
   allowedGh: Record<string, string[]>;
+  /**
+   * Lets `gh pr merge <number> --auto --squash` and `gh pr merge <number> --disable-auto` through, in exactly those
+   * shapes. That only arms or disarms GitHub's own auto-merge on a PR in the current repo: GitHub does the merge, and
+   * only once the branch ruleset is satisfied. Every other `gh pr merge` form stays denied.
+   */
+  allowPrAutoMerge: boolean;
   /** `terraform <sub>` / `tofu <sub>`. apply/destroy/import/state are always denied, never listed here. */
   allowedTerraform: string[];
   /** Branches a push may never target. */
@@ -115,6 +121,7 @@ export const BUILDER_GUARD_POLICY: PiGuardPolicy = {
     run: ["view", "list", "watch"],
     api: ["*"],
   },
+  allowPrAutoMerge: true,
   allowedTerraform: IR_TERRAFORM,
   defaultBranches: ["main", "master", "trunk", "develop", "release"],
   secretPathPatterns: SHARED_SECRET_PATHS,
@@ -139,6 +146,7 @@ export const INFRASTRUCTURE_GUARD_POLICY: PiGuardPolicy = {
   denyMcpToolPatterns: [...BUILDER_GUARD_POLICY.denyMcpToolPatterns],
   writeRoots: [...BUILDER_GUARD_POLICY.writeRoots],
   profile: "infrastructure",
+  allowPrAutoMerge: false,
   allowedCommands: [...BASE_COMMANDS.filter((name) => name !== "curl" && name !== "wget"), "terraform", "tofu"],
   allowedGh: {
     pr: ["create", "view", "list", "checks", "diff", "status", "comment"],

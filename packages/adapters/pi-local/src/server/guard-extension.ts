@@ -328,12 +328,29 @@ function checkApiComment(words, from, state) {
   return null;
 }
 
+// Arming GitHub's auto-merge is not a merge: GitHub merges later, only when the ruleset passes. The whole command must
+// be exactly "gh pr merge <number> --auto --squash" (flags in either order) or "gh pr merge <number> --disable-auto".
+// Nothing may come before "pr" and no other flag is accepted, so --admin, --repo, -R, a branch or URL target and a
+// plain merge all stay denied. It must also target the workspace's own repo, and the guard cannot follow every way a
+// shell can retarget gh (GH_REPO, GIT_DIR, a token, cd, env --chdir, source, git remote). So it fails closed: if anything
+// other than a plain gh command ran earlier in the same command line, the allowance is off.
+const PR_AUTO_MERGE_HINT = "BLOCKED by the Paperclip guard: builders may not merge a pull request. The only merge commands allowed are gh pr merge <number> --auto --squash and gh pr merge <number> --disable-auto, typed exactly like that, as a command of their own, with nothing but other gh commands on the same command line (no cd, no variable assignment, no wrapper) and no --repo, -R or other flag. They only turn GitHub's own auto-merge on or off for your pull request in this repository.";
+function isPrAutoMergeToggle(words, state) {
+  if (state.nonGhSeen) return false;
+  if (words.length < 5 || words[0] !== "gh" || words[1] !== "pr" || words[2] !== "merge" || !/^[0-9]+$/.test(words[3])) return false;
+  const flags = words.slice(4).sort().join(" ");
+  return flags === "--auto --squash" || flags === "--disable-auto";
+}
+
 function checkGh(words, state) {
   const group = words.slice(1).find((w) => !w.startsWith("-"));
   const idx = group ? words.indexOf(group) : -1;
   if (!group) return null;
   const action = words.slice(idx + 1).find((w) => !w.startsWith("-"));
-  if (group === "pr" && action === "merge") return deny("merging a pull request");
+  if (group === "pr" && action === "merge") {
+    if (POLICY.allowPrAutoMerge && isPrAutoMergeToggle(words, state)) return null;
+    return deny("merging a pull request", POLICY.allowPrAutoMerge ? PR_AUTO_MERGE_HINT : undefined);
+  }
   if ((group === "pr" && (action === "comment" || action === "review")) || (group === "issue" && action === "comment")) {
     const dismissed = checkCommentBody(words, idx + 1, state);
     if (dismissed) return dismissed;
@@ -396,6 +413,7 @@ function relativeScript(word) {
 
 function checkSimple(input, _cwd, state) {
   const cwd = state.cwd;
+  if (input.length > 0 && input[0] !== "gh") state.nonGhSeen = true;
   let words = input.slice();
   for (let guard = 0; guard < 20 && words.length > 0; guard++) {
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) { words.shift(); continue; }

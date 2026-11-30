@@ -93,6 +93,11 @@ force as the backstop (the workflow is not a bypass actor):
   `pnpm-workspace.yaml`, env files, CODEOWNERS, `patches/`, `tools/upstream-sync/`, `FORK_OWNED.md`
   and this document. A person merges those.
 
+The Pi builder guard lets a builder run `gh pr merge <number> --auto --squash` and `gh pr merge <number> --disable-auto`
+(and no other merge command), because `arcadia` uses GitHub's native auto-merge. In this repository that command does
+nothing: the GitHub auto-merge setting stays off, so GitHub refuses it, and the workflow above with its hold list
+remains the only unattended merge path.
+
 Upstream-sync pull requests (`factory/sync...` and `factory/upstream-sync...`) are never merged by
 it: they need merge commits, and the workflow always squashes. A merge made with `GITHUB_TOKEN` does
 not start push-triggered workflows on `master` (no lockfile refresh, canary or image for that merge).
