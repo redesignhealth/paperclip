@@ -2157,12 +2157,6 @@ test.describe("Board send delivery refresh", () => {
         page,
         request,
       }) => {
-        // Quarantined variant only (uuid, classic=false). TODO(flaky-e2e): the
-        // `Paperclip announcements` aside intercepts pointer events on "Add to composer".
-        test.fixme(
-          entry === "uuid" && !classic,
-          "Flaky e2e quarantined: announcements aside intercepts pointer events on Add to composer (TODO(flaky-e2e))",
-        );
         const selected = await seedCompanyAndAgent(request);
         const target = await seedCompanyAndAgent(request);
         const issue = await json<{ id: string; identifier: string }>(
@@ -3256,12 +3250,6 @@ test.describe("Exact failed chat run retry", () => {
       test(`${surface}: selected run ${outcome} preserves exact retry authority and truthful feedback`, async ({
         page,
       }, testInfo) => {
-        // Quarantined variant only (agent run, denied). TODO(flaky-e2e): the mocked
-        // 409 denial text never renders; failed twice in a row on an unrelated PR.
-        test.fixme(
-          surface === "agent run" && outcome === "denied",
-          "Flaky e2e quarantined: mocked 409 denial text never renders (TODO(flaky-e2e))",
-        );
         const now = Date.now();
         const run = {
           id: failedRunId,

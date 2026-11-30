@@ -599,8 +599,6 @@ test.describe("Signoff execution policy", () => {
   });
 
   test("happy path: executor → review → approval → done", async ({ page }) => {
-    // Quarantined: flaky in CI; fix in progress under TECH-11391.
-    test.fixme(true, "Flaky e2e quarantined, see TECH-11391");
     const issue = await createIssueWithPolicy(ctx, "Signoff happy path");
     const issueId = issue.id;
 
@@ -665,8 +663,6 @@ test.describe("Signoff execution policy", () => {
   });
 
   test("changes requested: reviewer bounces back to executor", async () => {
-    // Quarantined: flaky in CI; fix in progress under TECH-11391.
-    test.fixme(true, "Flaky e2e quarantined, see TECH-11391");
     const issue = await createIssueWithPolicy(ctx, "Signoff changes requested");
     const issueId = issue.id;
 
