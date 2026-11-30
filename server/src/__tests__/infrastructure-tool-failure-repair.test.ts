@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
 import {
   hasInfrastructureToolFailure,
   INFRASTRUCTURE_FAILURE_REPAIR_DELAY_MS,
   recordInfrastructureToolFailure,
+  resetInfrastructureToolFailureMemoryForTests,
+  settleInfrastructureToolFailureRecords,
 } from "../services/recovery/infrastructure-tool-failures.js";
+import { ToolGatewayHttpError, isPaperclipInfrastructureToolFailure } from "../services/tool-gateway.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 describe("disposition repair after infrastructure tool failures (TECH-11277)", () => {
@@ -39,9 +42,11 @@ describe("disposition repair after infrastructure tool failures (TECH-11277)", (
       }),
     });
     const repairRuns = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).filter(r => r.id !== runId);
+    const failureEvents = () => db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId))
+      .then(rows => rows.filter(r => r.eventType === "tool.infrastructure_failure"));
     const comments = () => db.select().from(issueComments).where(eq(issueComments.companyId, companyId));
     const flag = () => recordInfrastructureToolFailure(db, { companyId, runId, agentId, source: "callback_bridge", kind: "timeout", status: null, target: "POST /api/issues/x", message: "Sandbox callback bridge timed out" });
-    return { companyId, agentId, runId, recovery, repairRuns, comments, flag };
+    return { companyId, agentId, runId, recovery, repairRuns, comments, flag, failureEvents };
   }
 
   it("records an infrastructure failure on the run as a run event", async () => {
@@ -78,5 +83,48 @@ describe("disposition repair after infrastructure tool failures (TECH-11277)", (
     const repairs = await f.repairRuns();
     expect(repairs).toHaveLength(1);
     expect(repairs[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "issue_disposition_repair", scheduledRetryAttempt: 1 });
+  });
+
+  it("still delays the repair when the failure insert has not committed before recovery runs", async () => {
+    const f = await fixture({ finalMessage: true });
+    resetInfrastructureToolFailureMemoryForTests();
+    const inFlight = f.flag(); // not awaited: the insert is slower than finalization
+    expect(await f.recovery.reconcileLegacyContinuation(f.runId)).toBe("queued");
+    const repairs = await f.repairRuns();
+    expect(repairs.filter(r => r.status === "queued")).toHaveLength(0);
+    expect(repairs[0].status).toBe("scheduled_retry");
+    await inFlight;
+  });
+
+  it("settles an in-flight record, and the persisted event survives a restart", async () => {
+    const f = await fixture({ finalMessage: true });
+    resetInfrastructureToolFailureMemoryForTests();
+    void f.flag();
+    await settleInfrastructureToolFailureRecords(f.runId);
+    expect(await f.failureEvents()).toHaveLength(1);
+    resetInfrastructureToolFailureMemoryForTests(); // server restart
+    expect(await hasInfrastructureToolFailure(db, { companyId: f.companyId, runId: f.runId })).toBe(true);
+  });
+
+  it("writes at most one event per run, including across a second instance", async () => {
+    const f = await fixture({ finalMessage: true });
+    resetInfrastructureToolFailureMemoryForTests();
+    await Promise.all([f.flag(), f.flag(), f.flag()]);
+    await f.flag();
+    expect(await f.failureEvents()).toHaveLength(1);
+    resetInfrastructureToolFailureMemoryForTests(); // another instance, no memory of the first
+    await f.flag();
+    expect(await f.failureEvents()).toHaveLength(1);
+  });
+
+  it("records only gateway-raised 5xx of Paperclip-served tools, not third-party provider errors", () => {
+    const http = (status: number) => new ToolGatewayHttpError(status, "x", "tool_execution_failed");
+    expect(isPaperclipInfrastructureToolFailure({ providerType: "paperclip_self", status: 504, error: http(504) })).toBe(true);
+    expect(isPaperclipInfrastructureToolFailure({ providerType: "paperclip_virtual", status: 503, error: http(503) })).toBe(true);
+    expect(isPaperclipInfrastructureToolFailure({ providerType: "mcp_remote_http", status: 504, error: http(504) })).toBe(false);
+    expect(isPaperclipInfrastructureToolFailure({ providerType: "provider_rest", status: 502, error: http(502) })).toBe(false);
+    expect(isPaperclipInfrastructureToolFailure({ providerType: "paperclip_slack_chat", status: 502, error: http(502) })).toBe(false);
+    expect(isPaperclipInfrastructureToolFailure({ providerType: "paperclip_self", status: 502, error: new Error("untyped") })).toBe(false);
+    expect(isPaperclipInfrastructureToolFailure({ providerType: "paperclip_self", status: 403, error: http(403) })).toBe(false);
   });
 });

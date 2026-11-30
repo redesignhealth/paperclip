@@ -48,6 +48,23 @@ export function reportBridgeInfrastructureFailure(runId: string, failure: Bridge
   }
 }
 
+/**
+ * Classify an error thrown by the host-side forward. Returns null when it must
+ * not be recorded: the caller aborted (run cancellation, watchdog, closed
+ * stream), the bridge process hit its own capacity ceiling (not the API being
+ * overloaded), or an AbortError with no caller abort (ambiguous).
+ */
+export function classifyBridgeForwardError(
+  error: unknown,
+  callerSignal: AbortSignal | undefined,
+  isCapacityError: (error: unknown) => boolean,
+): "timeout" | "transport_error" | null {
+  if (callerSignal?.aborted || isCapacityError(error)) return null;
+  const name = error instanceof Error ? error.name : "";
+  if (name === "AbortError") return null;
+  return name === "TimeoutError" ? "timeout" : "transport_error";
+}
+
 export function isBridgeInfrastructureStatus(status: number): boolean {
   return status >= 500 && status <= 599;
 }

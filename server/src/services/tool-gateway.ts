@@ -392,6 +392,31 @@ export class ToolGatewayHttpError extends Error {
   }
 }
 
+const PAPERCLIP_SERVED_PROVIDER_TYPES: ReadonlySet<ToolGatewayProviderType> = new Set([
+  "paperclip_self",
+  "paperclip_plugin",
+  "paperclip_virtual",
+]);
+
+/**
+ * Whether a failed tool call is a failure of Paperclip's own infrastructure:
+ * a tool Paperclip serves itself (not an external MCP/REST provider such as
+ * Composio, nor a chat bridge to a third party) failing with a gateway-raised
+ * 5xx. Untyped exceptions that the caller maps to 502, and content-validation
+ * errors, are not evidence of Paperclip being overloaded.
+ */
+export function isPaperclipInfrastructureToolFailure(input: {
+  providerType: ToolGatewayProviderType;
+  status: number;
+  error: unknown;
+}) {
+  return (
+    PAPERCLIP_SERVED_PROVIDER_TYPES.has(input.providerType) &&
+    isInfrastructureFailureStatus(input.status) &&
+    input.error instanceof ToolGatewayHttpError
+  );
+}
+
 /** Repeated discovery rows are one tool; conflicting bindings stay ambiguous. */
 export function deduplicateToolDescriptors(tools: readonly ToolGatewayDescriptor[]): ToolGatewayDescriptor[] {
   const unique = new Map<string, ToolGatewayDescriptor>();
@@ -12428,8 +12453,11 @@ export function createToolGatewayService(
           }
         }
         if (
-          isInfrastructureFailureStatus(status) &&
-          !(normalizedError instanceof ToolContentValidationError)
+          isPaperclipInfrastructureToolFailure({
+            providerType: tool.providerType,
+            status,
+            error: normalizedError,
+          })
         ) {
           await recordInfrastructureToolFailure(db, {
             companyId: session.companyId,

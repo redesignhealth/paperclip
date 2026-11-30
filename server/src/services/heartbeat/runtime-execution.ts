@@ -38,7 +38,7 @@ import {
 } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createRunUsageRecorder } from "../usage-receipts.js";
 import { subscribeBridgeInfrastructureFailures } from "@paperclipai/adapter-utils/bridge-infrastructure-failure";
-import { recordInfrastructureToolFailure } from "../recovery/infrastructure-tool-failures.js";
+import { recordInfrastructureToolFailure, settleInfrastructureToolFailureRecords } from "../recovery/infrastructure-tool-failures.js";
 import { applyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-result";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isConversation } from "../agent-conversations.js";
@@ -976,6 +976,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         adapterResult = await guardedDispatch.resultPromise;
       } finally {
         unsubscribeBridgeFailures();
+        // Let an in-flight failure record commit before the run is finalized
+        // and recovery decides on a repair turn.
+        await settleInfrastructureToolFailureRecords(run.id);
       }
     }
     adapterResult = identityRedactor.redact(adapterResult);

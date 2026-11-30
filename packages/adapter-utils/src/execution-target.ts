@@ -94,7 +94,11 @@ import {
   type RunProcessResult,
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
-import { isBridgeInfrastructureStatus, reportBridgeInfrastructureFailure } from "./bridge-infrastructure-failure.js";
+import {
+  classifyBridgeForwardError,
+  isBridgeInfrastructureStatus,
+  reportBridgeInfrastructureFailure,
+} from "./bridge-infrastructure-failure.js";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import {
@@ -4702,12 +4706,17 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     };
   };
 
-  // Report infrastructure failures of a forwarded callback (timeout, transport
-  // error, 5xx) to the host's per-run listener, then return or rethrow unchanged.
+  // Report infrastructure failures of a forwarded callback to the host's per-run
+  // listener, then return or rethrow unchanged. Only the bridge's own forward
+  // timeout, a transport error, or a 5xx counts. A request the caller aborted
+  // (run cancellation, watchdog, closed stream) is not a failure of the Paperclip
+  // server, and neither is host-side bridge capacity pressure
+  // (`BridgeProcessCapacityError` is the bridge process's own memory ceiling,
+  // not the API being overloaded), so neither is reported.
   const forwardBridgeRequest: typeof forwardBridgeRequestUninstrumented = async (request, signal, options) => {
     try {
       const response = await forwardBridgeRequestUninstrumented(request, signal, options);
-      if (isBridgeInfrastructureStatus(response.status)) {
+      if (isBridgeInfrastructureStatus(response.status) && !signal?.aborted) {
         reportBridgeInfrastructureFailure(input.runId, {
           kind: "http_5xx",
           status: response.status,
@@ -4718,14 +4727,16 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       }
       return response;
     } catch (error) {
-      const name = error instanceof Error ? error.name : "";
-      reportBridgeInfrastructureFailure(input.runId, {
-        kind: name === "TimeoutError" || name === "AbortError" ? "timeout" : "transport_error",
-        status: null,
-        method: request.method,
-        path: request.path,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      const kind = classifyBridgeForwardError(error, signal, (e) => e instanceof BridgeProcessCapacityError);
+      if (kind) {
+        reportBridgeInfrastructureFailure(input.runId, {
+          kind,
+          status: null,
+          method: request.method,
+          path: request.path,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
       throw error;
     }
   };
