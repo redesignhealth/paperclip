@@ -141,6 +141,7 @@ async function invokeHeartbeat(
   agentId: string,
   issueId: string,
 ): Promise<string> {
+  const wakeRequestedAtMs = Date.now();
   const res = await board.post(`${BASE_URL}/api/agents/${agentId}/wakeup`, {
     data: {
       source: "on_demand",
@@ -239,7 +240,13 @@ async function invokeHeartbeat(
         if (
           typeof recentRun.id === "string" &&
           recentRun.agentId === agentId &&
-          (context.issueId === issueId || context.taskId === issueId)
+          (context.issueId === issueId || context.taskId === issueId) &&
+          // A deferred wake becomes a run only after the blocking run
+          // releases the lock. Until then this list holds only this agent's
+          // earlier runs for the issue, which the server may already have
+          // cancelled when the issue moved to another stage
+          // (`lock_released_on_reassignment`). Those are not this wake's run.
+          Date.parse(recentRun.createdAt) >= wakeRequestedAtMs
         ) {
           return recentRun.id;
         }
