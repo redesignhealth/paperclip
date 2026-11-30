@@ -165,11 +165,12 @@ describe("replyToUnauthorizedSender", () => {
   });
 
   it("swallows a failure to resolve the runtime context", async () => {
-    const { replyToUnauthorizedSender, stage } = build();
+    const { replyToUnauthorizedSender, stage, schedule } = build();
     await expect(
       replyToUnauthorizedSender({
         endpoint,
         thread,
+        userId: "U-SENDER",
         deliveryId: "delivery-1",
         runtimeContext: async () => {
           throw new Error("endpoint gone");
@@ -177,7 +178,9 @@ describe("replyToUnauthorizedSender", () => {
       }),
     ).resolves.toBeUndefined();
     expect(stage).not.toHaveBeenCalled();
+    expect(schedule).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatchObject({ endpointId: "endpoint-1", error: "endpoint gone" });
   });
 
   it("stays silent when the agent has no display name", async () => {
