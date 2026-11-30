@@ -9,6 +9,15 @@ name: Auto Approve Job
 # - classify: unprivileged (read-only token, no OIDC). Checks the PR is eligible and decides, from the
 #   DEFAULT-BRANCH workflow definitions, which CI workflows are required for the PR's changed files.
 #   Installs pinned PyYAML in an isolated runner venv.
+# - verify-sync (TECH-9828): unprivileged (contents: read only, no OIDC, no App token, no AWS). For upstream-sync PRs
+#   it proves which resolution diff the head implies, so the gate can accept an Argus `APPROVE-DIFF` only for exactly
+#   that diff. It fetches git OBJECTS (fork master and the PR head by `refs/pull/N/head`, then upstream master from its
+#   constant URL, anonymously) into a fresh bare scratch repo and runs `upstream-sync/cli.mjs gate-verify` from the
+#   trusted default-branch checkout with git pinned (no system/global config, no hooks, gitattributes read from fork
+#   master, never from the PR). No PR code is checked out or run, nothing PR-supplied is trusted (not the branch
+#   name, not any ref but the fetched ones). Only a strictly validated result crosses to the gate: state, head sha,
+#   `sha256:<hex>` digest, empty flag (scripts/sync_gate.py). Any failure there yields `unavailable`, which the gate
+#   reads as "no sync approval possible"; ordinary PRs are judged exactly as before.
 # - gate: privileged. Installs pinned PyYAML in an isolated runner venv BEFORE credential loading, assumes
 #   the AWS role, reads the App private key from SSM (fixed name), mints a token scoped to this repository
 #   with checks: write + pull-requests: write, and runs gate_run.py.
@@ -87,9 +96,79 @@ jobs:
           PR_NUMBER: ${{ inputs.prNumber }}
         run: '"$RUNNER_TEMP/gate-venv/bin/python" .github/scripts/path_filter.py'
 
-  gate:
+  verify-sync:
     needs: classify
     if: needs.classify.outputs.eligible == 'true' && github.ref == 'refs/heads/master' && github.repository_id == '1326789272' && github.repository_owner == 'redesignhealth' && github.repository_owner_id == '216950685'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      sync: ${{ steps.verdict.outputs.sync }}
+    steps:
+      - name: Require the default branch of paperclip
+        env:
+          REF: ${{ github.ref }}
+          REPO_ID: ${{ github.repository_id }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_OWNER_ID: ${{ github.repository_owner_id }}
+        run: |
+          [ "$REF" = "refs/heads/master" ] && [ "$REPO_ID" = "1326789272" ] && [ "$REPO_OWNER" = "redesignhealth" ] && [ "$REPO_OWNER_ID" = "216950685" ] \
+            || { echo "::error::the auto-approval gate runs only from refs/heads/master of redesignhealth/paperclip (owner id 216950685)"; exit 1; }
+
+      - name: Checkout trusted gate scripts (default-branch SHA, never the PR head)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+
+      - name: Fetch git objects of the PR head and fork master (objects only; nothing is checked out)
+        id: fetch
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.prNumber }}
+          EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
+          SCRATCH: ${{ runner.temp }}/sync-scratch/repo
+        run: |
+          set -euo pipefail
+          bash .github/scripts/sync-fetch.sh | tee "$RUNNER_TEMP/sync-fetch.out"
+
+      - name: Judge the sync shape and recompute the resolution diff (trusted script, scratch repo, no credentials)
+        id: judge
+        if: steps.fetch.outcome == 'success'
+        continue-on-error: true
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
+          SCRATCH: ${{ runner.temp }}/sync-scratch/repo
+          RESULT: ${{ runner.temp }}/sync-result.json
+        run: |
+          set -euo pipefail
+          rm -f "$RESULT"
+          # The fetch step reported a head with no merge commit: not a sync PR, nothing more to fetch or compute.
+          if [ "$(tail -n 1 "$RUNNER_TEMP/sync-fetch.out")" = "NO_MERGE_COMMIT" ]; then
+            printf '{"state":"not-sync","head":"%s","reason":"NO_MERGE_COMMIT"}\n' "$EXPECTED_HEAD_SHA" > "$RESULT"
+            exit 0
+          fi
+          # The scratch repo is the working directory; the script comes from the trusted checkout by absolute path.
+          cd "$SCRATCH"
+          node "$GITHUB_WORKSPACE/.github/scripts/upstream-sync/cli.mjs" gate-verify --head "$EXPECTED_HEAD_SHA" --fetch-upstream > "$RESULT"
+
+      - name: Validate the result and publish it as the job output
+        id: verdict
+        if: always()
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
+          SYNC_RESULT_FILE: ${{ runner.temp }}/sync-result.json
+        run: python3 .github/scripts/sync_gate.py
+
+  gate:
+    needs: [classify, verify-sync]
+    # `!cancelled()`: a failed or skipped verify-sync must not stop ordinary PRs from being gated; the gate then
+    # receives no (or a failed) shape result, which it treats as `unavailable`.
+    if: ${{ !cancelled() && needs.classify.result == 'success' && needs.classify.outputs.eligible == 'true' && github.ref == 'refs/heads/master' && github.repository_id == '1326789272' && github.repository_owner == 'redesignhealth' && github.repository_owner_id == '216950685' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -166,4 +245,6 @@ jobs:
           PR_NUMBER: ${{ inputs.prNumber }}
           EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
           REQUIRED_WORKFLOWS: ${{ needs.classify.outputs.required }}
+          # Validated again, strictly, by gate_run.py (sync_gate.parse) and bound to EXPECTED_HEAD_SHA.
+          SYNC_SHAPE: ${{ needs.verify-sync.outputs.sync }}
         run: '"$RUNNER_TEMP/gate-venv/bin/python" .github/scripts/gate_run.py'

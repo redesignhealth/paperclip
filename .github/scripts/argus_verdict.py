@@ -50,7 +50,7 @@ class ArgusResult:
     code: str
     summary: str
     # Set only when the approval is an APPROVE-DIFF on a caller-supplied diff. An ordinary APPROVE leaves it None.
-    # evaluate() does not set it yet: it still rejects APPROVE-DIFF as INVALID_VERDICT (see gate_run.run).
+    # Only evaluate_supplied() sets it; evaluate() still rejects APPROVE-DIFF as INVALID_VERDICT.
     supplied_diff: SuppliedDiff | None = None
 
     @property
@@ -71,7 +71,11 @@ def _parse_aware(value: Any) -> float | None:
     return dt.timestamp()
 
 
-def evaluate(raw: Any, head_sha: str, pr_number: int) -> ArgusResult:
+def _newest_for_head(raw: Any, head_sha: str, pr_number: int) -> ArgusResult | list[dict[str, Any]]:
+    """The newest round(s) recorded for exactly `head_sha`, or an ArgusResult when there is nothing usable.
+
+    Shared by the ordinary and the supplied-diff evaluation so both select rounds identically.
+    """
     short = head_sha[:7]
     if not gate_lib.is_full_sha(head_sha):
         return ArgusResult("error", "INVALID_SHA", "The PR head SHA is not a full commit SHA.")
@@ -103,7 +107,14 @@ def evaluate(raw: Any, head_sha: str, pr_number: int) -> ArgusResult:
             return ArgusResult("error", "MALFORMED_TIMESTAMP", f"An Argus round for {short} has no valid timezone-aware timestamp.")
         stamped.append((epoch, rnd))
     newest = max(epoch for epoch, _ in stamped)
-    tied = [rnd for epoch, rnd in stamped if epoch == newest]
+    return [rnd for epoch, rnd in stamped if epoch == newest]
+
+
+def evaluate(raw: Any, head_sha: str, pr_number: int) -> ArgusResult:
+    short = head_sha[:7]
+    tied = _newest_for_head(raw, head_sha, pr_number)
+    if isinstance(tied, ArgusResult):
+        return tied
 
     if any(rnd.get("verdict") == "BLOCKING" for rnd in tied):
         return ArgusResult("blocking", "VERDICT_BLOCKING", f"The newest Argus review of {short} is BLOCKING.")
@@ -112,6 +123,48 @@ def evaluate(raw: Any, head_sha: str, pr_number: int) -> ArgusResult:
     if any(rnd.get("verdict") != "APPROVE" for rnd in tied):
         return ArgusResult("error", "INVALID_VERDICT", f"The newest Argus review of {short} has an unrecognised verdict.")
     return ArgusResult("approve", "EXACT_HEAD_APPROVE", f"Argus approved exactly the current head {short}.")
+
+
+_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def evaluate_supplied(raw: Any, head_sha: str, pr_number: int, expected_digest: str) -> ArgusResult:
+    """Judge the supplied-diff rounds (`?review_kind=supplied_diff`) of the PR against the recomputed digest.
+
+    Same selection as `evaluate` (newest round(s) for exactly the head; no fallback). Approved only when every one
+    of the newest rounds is a completed `APPROVE-DIFF` of kind `supplied_diff` whose `diff_digest` equals
+    `expected_digest`, the digest the gate recomputed for this head. A null or malformed digest is `error`
+    (not approved); a different digest is `blocking`: that approval is for another document.
+    """
+    short = head_sha[:7]
+    if not isinstance(expected_digest, str) or not _DIGEST_RE.fullmatch(expected_digest):
+        return ArgusResult("error", "EXPECTED_DIGEST_INVALID", "The recomputed resolution-diff digest is malformed.")
+    tied = _newest_for_head(raw, head_sha, pr_number)
+    if isinstance(tied, ArgusResult):
+        return tied
+    if any(rnd.get("verdict") == "BLOCKING-DIFF" for rnd in tied):
+        return ArgusResult("blocking", "VERDICT_BLOCKING", f"The newest supplied-diff review of {short} is BLOCKING-DIFF.")
+    if any(rnd.get("current_stage") != TERMINAL_STAGE for rnd in tied):
+        return ArgusResult("pending", "NON_TERMINAL_ROUND", f"The newest supplied-diff review of {short} is not completed yet.")
+    if any(rnd.get("verdict") != "APPROVE-DIFF" or rnd.get("review_kind") != "supplied_diff" for rnd in tied):
+        return ArgusResult("error", "INVALID_VERDICT", f"The newest supplied-diff review of {short} has an unrecognised verdict or kind.")
+    digests = [rnd.get("diff_digest") for rnd in tied]
+    if not all(isinstance(d, str) and _DIGEST_RE.fullmatch(d) for d in digests):
+        return ArgusResult("error", "DIFF_DIGEST_INVALID", f"The supplied-diff approval of {short} has no usable diff digest.")
+    if any(d != expected_digest for d in digests):
+        return ArgusResult(
+            "blocking",
+            "DIFF_DIGEST_MISMATCH",
+            f"The supplied-diff approval of {short} reviewed a different resolution diff than this head implies.",
+        )
+    round_id = tied[0].get("id")
+    return ArgusResult(
+        "approve",
+        "SUPPLIED_DIFF_APPROVE",
+        f"Argus approved the resolution diff of exactly the current head {short} (digest verified).",
+        # The storage record carries the round `id` but no requester; the disclosure says so rather than inventing one.
+        supplied_diff=SuppliedDiff(digest=expected_digest, review_id=round_id if isinstance(round_id, str) else "", requested_by="unavailable"),
+    )
 
 
 def fetch_api_key() -> str:
@@ -144,10 +197,12 @@ def fetch_api_key() -> str:
     return key
 
 
-def fetch_reviews(pr_number: int, api_key: str) -> Any:
+def fetch_reviews(pr_number: int, api_key: str, review_kind: str | None = None) -> Any:
+    """Ordinary rounds by default (the API's default kind). `review_kind="supplied_diff"` lists only supplied-diff rounds."""
+    query = "" if review_kind is None else f"?review_kind={review_kind}"
     return gate_lib.request_json(
         gate_lib.ARGUS_API,
-        f"/api/v1/code-review/storage/reviews/{gate_lib.OWNER}/{gate_lib.REPO_NAME}/{pr_number}",
+        f"/api/v1/code-review/storage/reviews/{gate_lib.OWNER}/{gate_lib.REPO_NAME}/{pr_number}{query}",
         headers={"X-API-Key": api_key, "Accept": "application/json", "User-Agent": "paperclip-auto-approve"},
     )
 
@@ -159,3 +214,12 @@ def check(pr_number: int, head_sha: str, api_key: str) -> ArgusResult:
     except GateError as exc:
         return ArgusResult("error", f"ARGUS_API_{exc.code}", "The Argus review API could not be read; failing closed.")
     return evaluate(raw, head_sha, pr_number)
+
+
+def check_supplied(pr_number: int, head_sha: str, api_key: str, expected_digest: str) -> ArgusResult:
+    """Fetch the supplied-diff rounds and evaluate them against the recomputed digest; API errors are `error`."""
+    try:
+        raw = fetch_reviews(pr_number, api_key, "supplied_diff")
+    except GateError as exc:
+        return ArgusResult("error", f"ARGUS_API_{exc.code}", "The Argus review API could not be read; failing closed.")
+    return evaluate_supplied(raw, head_sha, pr_number, expected_digest)

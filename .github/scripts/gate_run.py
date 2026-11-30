@@ -35,6 +35,7 @@ from typing import Any, Callable
 import argus_verdict
 import ci_aggregate
 import gate_lib
+import sync_gate
 from gate_lib import GateError
 
 
@@ -209,6 +210,8 @@ def run(
     fetch_key: Callable[[], str] = argus_verdict.fetch_api_key,
     argus_check: Callable[[int, str, str], argus_verdict.ArgusResult] = argus_verdict.check,
     ci_check: Callable[..., ci_aggregate.CiResult] = ci_aggregate.aggregate,
+    sync: sync_gate.SyncShape = sync_gate.UNAVAILABLE,
+    supplied_check: Callable[[int, str, str, str], argus_verdict.ArgusResult] = argus_verdict.check_supplied,
 ) -> int:
     """Return 0 when every outcome was published as intended, 1 on an infrastructure/data error."""
     pr_path = f"/repos/{gate_lib.REPO}/pulls/{pr_number}"
@@ -219,6 +222,11 @@ def run(
         return 0
     sha = live["head"]["sha"]
     pr_head_repo_id = (live.get("head") or {}).get("repo", {}).get("id")
+    if sync.state != "unavailable" and sync.head != sha:
+        # The shape verdict was computed for another commit: it says nothing about this head.
+        print("::notice::sync shape was computed for a different head; ignoring it")
+        sync = sync_gate.UNAVAILABLE
+    sync_empty = sync.state == "sync" and sync.empty
     initial_labels = [l.get("name") for l in (live.get("labels") or []) if isinstance(l, dict) and isinstance(l.get("name"), str)]
 
     try:
@@ -246,6 +254,22 @@ def run(
             return out
         return Outcome("pending", out.title, out.summary + "\nPassed; waiting for the other gate before concluding success.")
 
+    def argus_for(key: str) -> argus_verdict.ArgusResult:
+        result = argus_check(pr_number, sha, key)
+        if not (sync.state == "sync" and result.state == "pending" and result.code in ("MISSING_REVIEW", "STALE_REVIEW")):
+            # Any ordinary round recorded for this head (APPROVE, BLOCKING, running, malformed) decides alone, also for
+            # a sync-shaped head: a BLOCKING review is never bypassed by the sync paths below.
+            return result
+        if sync_empty:
+            # No ordinary round, and a merge-only head whose recomputed resolution diff is byte-for-byte empty (clean
+            # merges, no fix commits): nothing of ours is left to review, so no review is required. The shape and the
+            # recompute are bound to this exact head (sync.head == sha, and every evaluation re-reads the live head).
+            return argus_verdict.ArgusResult(
+                "approve", "EMPTY_RESOLUTION_DIFF", f"{sha[:7]} is a clean upstream merge with an empty resolution diff."
+            )
+        # A supplied-diff approval is consulted only here and only for a sync-shaped head.
+        return supplied_check(pr_number, sha, key, sync.digest)
+
     def evaluate(key: str) -> tuple[argus_verdict.ArgusResult, ci_aggregate.CiResult]:
         fresh = read.get(pr_path)
         why = gate_lib.pr_ineligibility(fresh, expected_head=sha)
@@ -257,7 +281,7 @@ def run(
             raise Superseded("LABELS_CHANGED")
         current_required = recompute_required(required, fresh_labels)
         return (
-            argus_check(pr_number, sha, key),
+            argus_for(key),
             ci_check(read, sha, current_required, pr_head_repo_id=fresh_head_repo_id, pr_labels=fresh_labels),
         )
 
@@ -275,8 +299,8 @@ def run(
         if argus.passed and ci.state == "SUCCESS" and argus.supplied_diff is not None:
             # Approved on an APPROVE-DIFF: say so on the PR BEFORE concluding success, and do not conclude if the
             # comment cannot be posted (the fact must be visible). Never reached for an ordinary APPROVE.
-            # NOTE: argus_verdict.evaluate does not yet accept APPROVE-DIFF or set `supplied_diff`; once it does
-            # (and binds the round's digest to the PR's resolution diff), this is where the disclosure fires.
+            # `supplied_diff` is set only by argus_verdict.evaluate_supplied, after the round's digest was equal to
+            # the digest recomputed for this head.
             post_supplied_diff_comment(app, pr_number, sha, argus.supplied_diff)
         publish_pair(argus_outcome(argus), ci_outcome(ci))
     except Superseded as exc:
@@ -303,9 +327,10 @@ def main() -> int:
             isinstance(p, str) and gate_lib.WORKFLOW_PATH_RE.fullmatch(p) for p in required
         ):
             raise GateError("INVALID_REQUIRED_WORKFLOWS")
+        sync = sync_gate.parse(os.environ.get("SYNC_SHAPE", ""), expected)
         read = gate_lib.GitHub(os.environ.get("GITHUB_TOKEN", ""))
         app = gate_lib.GitHub(os.environ.get("APP_TOKEN", ""))
-        return run(pr_number, expected, required, read=read, app=app)
+        return run(pr_number, expected, required, read=read, app=app, sync=sync)
     except GateError as exc:
         print(f"::error::gate failed: {exc.code}")
         return 1

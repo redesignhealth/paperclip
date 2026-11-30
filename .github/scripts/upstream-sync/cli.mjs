@@ -13,6 +13,7 @@ const COMMANDS = {
   context: () => import("./commands/context.mjs"),
   "resolution-diff": () => import("./commands/resolution-diff.mjs"),
   submit: () => import("./commands/submit.mjs"),
+  "gate-verify": () => import("./commands/gate-verify.mjs"),
 };
 
 export async function main(argv, io = {}) {

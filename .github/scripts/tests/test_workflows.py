@@ -220,6 +220,73 @@ class GateWorkflowHygieneTests(unittest.TestCase):
         )
 
 
+class VerifySyncJobTests(unittest.TestCase):
+    """TECH-9828: the sync-shape recompute runs in an unprivileged job; only a validated result reaches the gate."""
+
+    def setUp(self):
+        self.wf = load(REUSABLE_FILE)
+        self.job = self.wf["jobs"]["verify-sync"]
+
+    def test_job_has_no_credentials_of_any_kind(self):
+        self.assertEqual(self.job["permissions"], {"contents": "read"})
+        text = yaml.safe_dump(self.job)
+        for banned in ("id-token", "configure-aws-credentials", "create-github-app-token", "APP_TOKEN", "secrets.", "vars.", "ssm"):
+            self.assertNotIn(banned, text)
+
+    def test_job_checks_out_only_trusted_scripts_and_never_runs_pr_code(self):
+        checkouts = [s for s in steps(self.job) if s.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(len(checkouts), 1)
+        self.assertEqual(checkouts[0]["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(checkouts[0]["with"]["sparse-checkout"].strip(), ".github/scripts")
+        scripts = "\n".join(s["run"] for s in steps(self.job) if "run" in s)
+        for banned in ("pnpm", "npm ", "pip ", "git checkout", "git clone", "git worktree", "git switch"):
+            self.assertNotIn(banned, scripts)
+        self.assertNotIn("${{", scripts)  # no expression is interpolated into a shell; values arrive through env
+
+    def test_gate_job_waits_for_it_but_is_not_blocked_by_its_failure(self):
+        gate = self.wf["jobs"]["gate"]
+        self.assertEqual(set(gate["needs"]), {"classify", "verify-sync"})
+        self.assertIn("!cancelled()", gate["if"])
+        self.assertIn("needs.classify.result == 'success'", gate["if"])
+        self.assertIn("needs.classify.outputs.eligible == 'true'", gate["if"])
+        self.assertEqual(self.job["needs"], "classify")
+
+    def test_only_the_validated_output_crosses_to_the_gate(self):
+        self.assertEqual(self.job["outputs"], {"sync": "${{ steps.verdict.outputs.sync }}"})
+        verdict = next(s for s in steps(self.job) if s.get("id") == "verdict")
+        self.assertEqual(verdict["if"], "always()")
+        self.assertEqual(verdict["run"], "python3 .github/scripts/sync_gate.py")
+        publish = next(s for s in steps(self.wf["jobs"]["gate"]) if s.get("name", "").startswith("Publish the argus-gate"))
+        self.assertEqual(publish["env"]["SYNC_SHAPE"], "${{ needs.verify-sync.outputs.sync }}")
+
+    def test_fetch_and_judge_steps_never_fail_the_job_and_the_token_reaches_only_the_fetch(self):
+        fetch = next(s for s in steps(self.job) if s.get("id") == "fetch")
+        judge = next(s for s in steps(self.job) if s.get("id") == "judge")
+        self.assertIs(fetch["continue-on-error"], True)
+        self.assertIs(judge["continue-on-error"], True)
+        self.assertEqual(judge["if"], "steps.fetch.outcome == 'success'")
+        for s in steps(self.job):
+            has_token = "GITHUB_TOKEN" in (s.get("env") or {})
+            self.assertEqual(has_token, s is fetch, s.get("name"))
+        self.assertIn("set -euo pipefail", fetch["run"])
+        self.assertIn("gate-verify --head", judge["run"])
+        self.assertIn("--fetch-upstream", judge["run"])
+        self.assertIn('cd "$SCRATCH"', judge["run"])
+
+    def test_fetch_script_is_objects_only_and_hardened(self):
+        text = (REPO_ROOT / ".github" / "scripts" / "sync-fetch.sh").read_text(encoding="utf-8")
+        for needle in ("--template=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "core.hooksPath", "--no-recurse-submodules",
+                       "--bare", "::add-mask::"):
+            self.assertIn(needle, text)
+        for banned in ("checkout", "git clone", "worktree", "git pull", "git merge", "paperclipai"):
+            self.assertNotIn(banned, text)
+
+    def test_upstream_url_is_the_constant_in_the_trusted_script(self):
+        text = (REPO_ROOT / ".github" / "scripts" / "upstream-sync" / "lib" / "syncshape.mjs").read_text(encoding="utf-8")
+        self.assertIn('UPSTREAM_URL = "https://github.com/paperclipai/paperclip.git"', text)
+        self.assertIn('UPSTREAM_BRANCH = "master"', text)
+
+
 class GateTestsMirrorTests(unittest.TestCase):
     """The classifier must require gate-tests.yml exactly when gate-tests.yml's own paths
     filter would run it, so gate code can never change without the gate tests running."""

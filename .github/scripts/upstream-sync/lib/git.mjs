@@ -81,10 +81,11 @@ export function syncPoint(cwd, master, upstream) {
  * `git merge-tree --write-tree` of two commits without touching the work tree or index. A conflicted merge still
  * yields a tree (conflict markers inside the blobs), which is the "marker tree" the resolution diff is measured from.
  */
-export function mergeTree(cwd, ours, theirs, { pin = false } = {}) {
+export function mergeTree(cwd, ours, theirs, { pin = false, attrTree = null } = {}) {
   // `pin` fixes the merge settings that change the marker tree, so every machine builds the same one.
+  // `attrTree` (a commit) is where gitattributes (`merge=`, `-merge`, `eol`, ...) are read from instead of the work tree.
   const config = pin
-    ? ["-c", "merge.conflictStyle=merge", "-c", "merge.renormalize=false", "-c", "merge.renames=true", "-c", "diff.algorithm=default", "-c", "diff.renames=true"]
+    ? [...(attrTree ? ["-c", `attr.tree=${attrTree}`, "-c", "core.attributesFile=/dev/null"] : []), "-c", "merge.conflictStyle=merge", "-c", "merge.renormalize=false", "-c", "merge.renames=true", "-c", "diff.algorithm=default", "-c", "diff.renames=true"]
     : [];
   const r = git(cwd, [...config, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", ours, theirs], {
     allowFail: true,
