@@ -1015,3 +1015,82 @@ export async function readCommsBoardOwnership(
   if (typeof ownerEmail !== "string" || ownerEmail.trim().length === 0) return { ok: false, reason: "registry_failed" };
   return { ok: true, ownerEmail, active };
 }
+// ---------------------------------------------------------------------------
+// Agent catalog archive (terminate)
+// ---------------------------------------------------------------------------
+
+export type ArchiveCatalogAgentOutcome =
+  | { outcome: "archived" | "already" }
+  | {
+      outcome: "not_applicable";
+      reason: "invalid_subject" | "catalog_off" | "catalog_agent_unknown" | "catalog_rejected" | "catalog_refused";
+    }
+  | { outcome: "failed"; reason: "registry_failed" | "catalog_ambiguous" };
+
+const CATALOG_AGENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CATALOG_ARCHIVE_REASON = "Paperclip agent terminated";
+
+/**
+ * Resolves the catalog agent bound to the entry's CURRENT comms sub (`GET /catalog/agents?binding_type=comms_sub&external_id=`,
+ * needs `ownership:read`), then archives it (`POST /catalog/agents/{id}/archive`, needs `catalog:write:paperclip` on the
+ * same ownership token). A reissued generation is a different sub, so only the sub passed in is ever archived. 404 means
+ * the catalog switch is off; 403 means the token lacks a scope. Both are not_applicable, never retried here. Only the
+ * agent id and status of a reply are read; no body or token is returned.
+ */
+export async function archiveCatalogAgentForSub(
+  config: CommsBoardProvisionerConfig,
+  request: { baseSub: string },
+  fetchImpl: FetchLike = tailnetAwareFetch,
+  timeoutMs: number = COMMS_BOARD_REQUEST_TIMEOUT_MS,
+): Promise<ArchiveCatalogAgentOutcome> {
+  if (!BASE_SUB_PATTERN.test(request.baseSub)) return { outcome: "not_applicable", reason: "invalid_subject" };
+  const call = async (path: string, init: RequestInit): Promise<{ status: number; body: unknown } | null> => {
+    try {
+      const response = await fetchImpl(`${config.ownershipApiUrl}${path}`, {
+        ...init,
+        headers: { authorization: `Bearer ${config.ownershipApiToken}`, ...(init.body ? { "content-type": "application/json" } : {}) },
+        signal: AbortSignal.timeout(timeoutMs),
+        redirect: "error",
+      });
+      const body: unknown = response.status === 200 ? await response.json() : null;
+      return { status: response.status, body };
+    } catch {
+      return null;
+    }
+  };
+  const refused = (status: number): ArchiveCatalogAgentOutcome | null =>
+    status === 404 ? { outcome: "not_applicable", reason: "catalog_off" }
+      : status === 401 || status === 403 ? { outcome: "not_applicable", reason: "catalog_rejected" }
+      : status === 422 ? { outcome: "not_applicable", reason: "catalog_refused" }
+      : status !== 200 ? { outcome: "failed", reason: "registry_failed" }
+      : null;
+
+  const lookup = await call(
+    `/catalog/agents?binding_type=comms_sub&external_id=${encodeURIComponent(request.baseSub)}`,
+    { method: "GET" },
+  );
+  if (!lookup) return { outcome: "failed", reason: "registry_failed" };
+  const lookupRefusal = refused(lookup.status);
+  if (lookupRefusal) return lookupRefusal;
+  const data = (lookup.body as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data)) return { outcome: "failed", reason: "registry_failed" };
+  if (data.length === 0) return { outcome: "not_applicable", reason: "catalog_agent_unknown" };
+  if (data.length > 1) return { outcome: "failed", reason: "catalog_ambiguous" };
+  const { agent_id: agentId, status } = (data[0] ?? {}) as Record<string, unknown>;
+  if (typeof agentId !== "string" || !CATALOG_AGENT_ID_PATTERN.test(agentId) || typeof status !== "string") {
+    return { outcome: "failed", reason: "registry_failed" };
+  }
+  if (status === "archived") return { outcome: "already" };
+
+  const archived = await call(`/catalog/agents/${agentId}/archive`, {
+    method: "POST",
+    body: JSON.stringify({ reason: CATALOG_ARCHIVE_REASON }),
+  });
+  if (!archived) return { outcome: "failed", reason: "registry_failed" };
+  const archiveRefusal = refused(archived.status);
+  if (archiveRefusal) return archiveRefusal;
+  const reply = (archived.body ?? {}) as Record<string, unknown>;
+  return reply.agent_id === agentId && reply.status === "archived"
+    ? { outcome: "archived" }
+    : { outcome: "failed", reason: "registry_failed" };
+}

@@ -77,6 +77,7 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
             version: changed.lifecycleVersion, operationId: changed.lifecycleOperation?.id },
           async () => { await driver.onReady?.(changed); }).catch(() => {});
         }
+        if (changed?.lifecycleState === "terminated" && !stopped) await driver.onTerminated?.(changed).catch(() => {});
         if (changed && !isLifecycleWorkPending(changed.lifecycleState)) return;
       } catch (error) {
         const message = lifecycleFailureMessage(failureContext, error);
