@@ -5,7 +5,7 @@
 # Inputs (env): SCRATCH (path, must not exist), PR_NUMBER, EXPECTED_HEAD_SHA, GITHUB_TOKEN (contents: read, sent
 # only to the origin URL). SYNC_ORIGIN_URL overrides the origin for tests; the workflow never sets it.
 # Result: refs/remotes/origin/master and refs/remotes/pr/head in $SCRATCH, or a non-zero exit. When the PR head has no
-# merge commit among its first MAX first-parent commits it cannot be a sync PR, so only that shallow slice is fetched
+# merge commit among its own first-parent commits (those not on fork master) it cannot be a sync PR, so only a shallow slice is fetched
 # and the script reports it on stdout as NO_MERGE_COMMIT (exit 0); the expensive full fetch is for merge-shaped PRs.
 set -euo pipefail
 
@@ -32,10 +32,14 @@ fi
 g() { git -C "$SCRATCH" "$@"; }
 PR_REF="refs/remotes/pr/head"
 
-g fetch --quiet --no-tags --no-recurse-submodules --depth="$MAX" "$ORIGIN" "+refs/pull/${PR_NUMBER}/head:${PR_REF}"
+# Master is fetched shallow alongside the head so the scan below can stop at fork master: only the PR's own
+# first-parent commits are looked at. Without that the scan runs into master's history, which almost always holds a
+# merge, and every ordinary PR would pay for the full fetch. If the PR's base is older than the shallow slice the
+# exclusion does not cut, a merge is found, and the full fetch below decides: slower, never wrong.
+g fetch --quiet --no-tags --no-recurse-submodules --depth="$MAX" "$ORIGIN" "+refs/pull/${PR_NUMBER}/head:${PR_REF}" "+refs/heads/master:refs/remotes/origin/master"
 [ "$(g rev-parse --verify "${PR_REF}^{commit}")" = "$EXPECTED_HEAD_SHA" ] || { echo "PR head is not the classified head" >&2; exit 1; }
 
-if [ -z "$(g rev-list --first-parent --merges -n 1 "$PR_REF")" ]; then
+if [ -z "$(g rev-list --first-parent --merges -n 1 "$PR_REF" --not refs/remotes/origin/master)" ]; then
   echo "NO_MERGE_COMMIT"
   exit 0
 fi

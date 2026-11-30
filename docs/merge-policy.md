@@ -52,7 +52,12 @@ the machine gate is live.
 - **Empty.** A merge-only head whose recomputed document is byte-equal to the empty document (clean merges, no fix
   commits, no mechanical lines) passes `argus-gate` with no Argus call. `ci-aggregate` still applies.
 
-What this does not cover: clean upstream code is unreviewed by design, including clean upstream changes under `.github/`.
+What this does not cover:
+
+- Clean upstream code is unreviewed by design, including clean upstream changes under `.github/`.
+- Mechanical paths (lockfiles, migrations, registered generated files) appear in the resolution diff as a blob sha
+  only. The digest binds which blob is there, but Argus never sees its content and the gate does not re-derive it.
+- The repo-admin bypass on the master ruleset (TECH-9840) is unchanged.
 
 ## Factory auto-merge exception (TECH-11016)
 

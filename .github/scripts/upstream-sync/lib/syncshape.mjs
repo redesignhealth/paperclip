@@ -65,7 +65,7 @@ export function withHardenedGit(attrTree, fn) {
     GIT_CONFIG_KEY_2: "gc.auto",
     GIT_CONFIG_VALUE_2: "0",
   };
-  const unset = ["GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_ATTR_SOURCE", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+  const unset = ["GIT_CONFIG_PARAMETERS", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_ATTR_SOURCE", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
   const saved = {};
   for (const k of [...Object.keys(set), ...unset]) saved[k] = process.env[k];
   // Any other GIT_CONFIG_KEY_n/VALUE_n left over from the caller's environment is beyond COUNT and is ignored.
