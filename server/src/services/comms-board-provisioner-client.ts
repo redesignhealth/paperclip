@@ -1076,11 +1076,11 @@ export async function archiveCatalogAgentForPaperclipAgent(
   if (!Array.isArray(data)) return { outcome: "failed", reason: "registry_failed" };
   if (data.length === 0) return { outcome: "not_applicable", reason: "catalog_agent_unknown" };
   if (data.length > 1) return { outcome: "failed", reason: "catalog_ambiguous" };
-  const { agent_id: agentId, status, platform, links } = (data[0] ?? {}) as Record<string, unknown>;
-  const linksThisAgent = Array.isArray(links) && links.some((link) => {
-    const l = (link ?? {}) as Record<string, unknown>;
-    return l.binding_type === "paperclip_agent" && l.external_id === request.agentId;
-  });
+  const { agent_id: agentId, status, platform, bindings } = (data[0] ?? {}) as Record<string, unknown>;
+  const paperclipLinks = (bindings as Record<string, unknown> | null | undefined)?.paperclip_agent;
+  const linksThisAgent = Array.isArray(paperclipLinks) && paperclipLinks.some(
+    (link) => ((link ?? {}) as Record<string, unknown>).external_id === request.agentId,
+  );
   if (platform !== "paperclip" || !linksThisAgent) return { outcome: "failed", reason: "catalog_mismatch" };
   if (typeof agentId !== "string" || !CATALOG_AGENT_ID_PATTERN.test(agentId) || typeof status !== "string") {
     return { outcome: "failed", reason: "registry_failed" };

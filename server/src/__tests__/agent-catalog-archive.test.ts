@@ -24,7 +24,7 @@ const ENV = {
 
 const json = (status: number, body: unknown = {}) => new Response(JSON.stringify(body), { status });
 const row = (status: string) => ({
-  agent_id: CATALOG_ID, status, platform: "paperclip", links: [{ binding_type: "paperclip_agent", external_id: AGENT_ID }],
+  agent_id: CATALOG_ID, status, platform: "paperclip", bindings: { paperclip_agent: [{ external_id: AGENT_ID, attributes: {}, created_at: "2026-11-30T00:00:00Z" }] },
 });
 const page = (status: string) => json(200, { data: [row(status)], has_more: false });
 
@@ -69,7 +69,7 @@ describe("archiveCatalogAgentForPaperclipAgent", () => {
     ["network error", [new Error("connect ECONNREFUSED")], { outcome: "failed", reason: "registry_failed" }],
     ["two matches", [json(200, { data: [row("active"), row("active")] })], { outcome: "failed", reason: "catalog_ambiguous" }],
     ["archive reply not archived", [page("active"), json(200, { agent_id: CATALOG_ID, status: "active" })], { outcome: "failed", reason: "registry_failed" }],
-    ["reply for another agent", [json(200, { data: [{ ...row("active"), links: [{ binding_type: "paperclip_agent", external_id: "other" }] }] })], { outcome: "failed", reason: "catalog_mismatch" }],
+    ["reply for another agent", [json(200, { data: [{ ...row("active"), bindings: { paperclip_agent: [{ external_id: "other", attributes: {}, created_at: "2026-11-30T00:00:00Z" }] } }] })], { outcome: "failed", reason: "catalog_mismatch" }],
     ["reply on another platform", [json(200, { data: [{ ...row("active"), platform: "slack" }] })], { outcome: "failed", reason: "catalog_mismatch" }],
     ["malformed lookup", [json(200, { data: [{ ...row("active"), agent_id: "nope" }] })], { outcome: "failed", reason: "registry_failed" }],
   ])("%s", async (_name, replies, expected) => {
