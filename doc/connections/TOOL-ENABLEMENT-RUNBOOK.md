@@ -62,7 +62,7 @@ When a catalog is discovered, tools not on a reviewed list are `quarantined` unt
 | RH Google MCP | `RH_GOOGLE_MCP_INITIAL_ACTIVE_TOOLS` (read tools plus `RH_GOOGLE_MCP_SAFE_WRITE_TOOLS`) | `default-mcp-spec.ts` | First consent of a **brand-new** personal instance only |
 | RH MCP (personal) | `readCeiling` | `default-mcp-spec.ts` | Caps effective agent access; first consent auto-approves it |
 | RH MCP (shared org) | `RH_MCP_SERVICE_REVIEWED_TOOLS` | `default-mcp-spec.ts` | Shared companies only |
-| Comms board | `reviewedTools.allow` (version 2) | `default-mcp-spec.ts` | Template bootstrap |
+| Comms board | `reviewedTools.allow` (version 4) | `default-mcp-spec.ts` | Template bootstrap |
 | Argus review | `ARGUS_REVIEW_REVIEWED_TOOLS` | `default-mcp-spec.ts` | Template bootstrap |
 
 Important details:

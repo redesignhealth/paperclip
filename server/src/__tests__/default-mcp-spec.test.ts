@@ -31,6 +31,7 @@ import {
   ARGUS_REVIEW_REVIEWED_TOOLS,
   ARGUS_REVIEW_REVIEWED_TOOLS_VERSION,
   COMMS_BOARD_REVIEWED_TOOLS,
+  COMMS_BOARD_REVIEWED_TOOLS_VERSION,
   DEFAULT_MCP_SPEC,
   DEFAULT_MCP_TEMPLATE_UID,
   agentMayUseConnectionTool,
@@ -683,16 +684,20 @@ describe("arcana-brain spec: default ON (TECH-7253)", () => {
 });
 
 describe("comms board spec: template bootstrap + reviewed allowlist (TECH-7271)", () => {
-  it("the comms entry bootstraps its template with exactly the 22 reviewed tools (version 3)", () => {
+  it("the comms entry bootstraps its template with exactly the reviewed tools (version 4)", () => {
     const comms = DEFAULT_MCP_SPEC.find((entry) => entry.key === "comms-board")!;
     expect(comms.templateBootstrap).toBe(true);
     expect(comms.defaultEnabled).toBe(false);
+    expect(COMMS_BOARD_REVIEWED_TOOLS_VERSION).toBe(4);
     expect(comms.reviewedTools).toEqual({
-      version: 3,
+      version: 4,
       allow: [
         "comms_whoami",
         "comms_list_agents",
         "comms_lookup_agent_by_email",
+        "comms_get_agent_profile",
+        "comms_search_agents",
+        "comms_lookup_agent",
         "comms_list_conversations",
         "comms_get_conversation",
         "comms_inbox",
@@ -715,6 +720,7 @@ describe("comms board spec: template bootstrap + reviewed allowlist (TECH-7271)"
       ],
     });
     expect(Object.isFrozen(COMMS_BOARD_REVIEWED_TOOLS)).toBe(true);
+    expect(new Set(COMMS_BOARD_REVIEWED_TOOLS).size).toBe(COMMS_BOARD_REVIEWED_TOOLS.length);
     for (const forbidden of [
       "comms_register",
       "comms_admin_register",
