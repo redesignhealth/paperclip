@@ -362,6 +362,7 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { boardProposalLinksService } from "../services/board-proposal-links.js";
 import {
   crossIssueInfluenceLimitError,
   crossIssueInfluenceRunContextError,
@@ -16782,6 +16783,10 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    // Board proposal cards: refresh pending ones for the conversation being viewed (throttled per link, off the request).
+    void boardProposalLinksService(db)
+      .refreshForIssue(issue.companyId, issue.id)
+      .catch((err: unknown) => logger.warn({ err: err instanceof Error ? err.message : "unknown" }, "board proposal refresh failed"));
     const interactions =
       await issueThreadInteractionService(db).listForIssue(id);
     res.json(interactions);

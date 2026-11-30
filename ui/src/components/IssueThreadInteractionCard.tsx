@@ -1,3 +1,4 @@
+import { BoardProposalCard } from "./BoardProposalCard";
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
@@ -3744,6 +3745,10 @@ export function IssueThreadInteractionCard({
         />
       </div>
     );
+  }
+  // A comms-board proposal card (server-created, TECH-11295): plain block, one line once decided.
+  if (interaction.kind === "request_confirmation" && interaction.payload.boardProposal) {
+    return <BoardProposalCard interaction={interaction} currentUserId={currentUserId} />;
   }
   if (isToolAction && interaction.kind === "request_confirmation" && toolActionState) {
     return (

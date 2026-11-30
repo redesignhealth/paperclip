@@ -11,7 +11,7 @@ import { errorHandler } from "../middleware/index.js";
 import { boardProposalRoutes } from "../routes/board-proposals.js";
 import { boardProposalLinksService } from "../services/board-proposal-links.js";
 import {
-  parseBoardProposal, summarizeBoardProposal, type BoardDecideOutcome, type BoardProposalClient,
+  parseBoardProposal, summarizeBoardProposal, type BoardDecideOutcome, type BoardProposalClient, type BoardProposalView,
 } from "../services/board-proposal-client.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -48,6 +48,18 @@ describe("parseBoardProposal", () => {
 type Db = ReturnType<typeof createDb>;
 
 class FakeBoard implements BoardProposalClient {
+  views = new Map<string, BoardProposalView>();
+  readCalls: string[][] = [];
+  readFails = false;
+  put(over: Record<string, unknown> = {}) {
+    const view = parseBoardProposal({ data: { structuredContent: dict(over) } })!;
+    this.views.set(view.proposalId, view);
+  }
+  async readProposals(ids: string[]) {
+    this.readCalls.push(ids);
+    if (this.readFails) return null;
+    return ids.map((id) => this.views.get(id)).filter((v): v is BoardProposalView => Boolean(v));
+  }
   decideCalls: Array<Parameters<BoardProposalClient["decide"]>[0]> = [];
   nextDecide: BoardDecideOutcome = { ok: true, status: "applied" };
   async decide(input: Parameters<BoardProposalClient["decide"]>[0]) {
@@ -327,6 +339,82 @@ describeEmbeddedPostgres("board proposal cards", () => {
       expect(card).toMatchObject({ status: "pending" });
       expect((card!.payload as any).boardProposal).toMatchObject({ contentDigest: "sha256:two", preview: "Edited note", contentChanged: false });
       expect((await links())[0]!.contentDigest).toBe("sha256:two");
+    });
+  });
+
+  describe("polling", () => {
+    it("on-read refresh settles a withdrawal and a decision made elsewhere, then throttles", async () => {
+      await enableFlag();
+      const s = await seed();
+      await recorded(s, "hold-w");
+      await recorded(s, "hold-d");
+      board.put({ proposal_id: "hold-w", status: "withdrawn" });
+      board.put({ proposal_id: "hold-d", status: "rejected" });
+      clock = new Date(Date.now() + 20_000);
+      expect(await service.refreshForIssue(s.companyId, s.issueId)).toBe(2);
+      const byProposal = Object.fromEntries((await links()).map((l) => [l.proposalId, l.status]));
+      expect(byProposal).toEqual({ "hold-w": "withdrawn", "hold-d": "rejected" });
+      const states = (await cards()).map((c) => c.status).sort();
+      expect(states).toEqual(["cancelled", "rejected"]);
+      // Nothing pending is left, so a second view reads nothing.
+      board.readCalls.length = 0;
+      await service.refreshForIssue(s.companyId, s.issueId);
+      expect(board.readCalls).toHaveLength(0);
+    });
+
+    it("does not read a link that was checked in the last 15 seconds", async () => {
+      await enableFlag();
+      const s = await seed();
+      await recorded(s);
+      board.put({ status: "pending" });
+      await service.refreshForIssue(s.companyId, s.issueId);
+      expect(board.readCalls).toHaveLength(0);
+      clock = new Date(Date.now() + 16_000);
+      await service.refreshForIssue(s.companyId, s.issueId);
+      expect(board.readCalls).toHaveLength(1);
+    });
+
+    it("picks up an in-place edit while still pending", async () => {
+      await enableFlag();
+      const s = await seed();
+      await recorded(s);
+      board.put({ content_digest: "sha256:two", action: { action_type: "comment", target_id: "RED-1", comment: "Edited" } });
+      clock = new Date(Date.now() + 20_000);
+      await service.refreshForIssue(s.companyId, s.issueId);
+      expect(((await cards())[0]!.payload as any).boardProposal).toMatchObject({ contentDigest: "sha256:two", preview: "Edited" });
+    });
+
+    it("changes nothing when the board cannot be read, and reads nothing with the flag off", async () => {
+      await enableFlag();
+      const s = await seed();
+      await recorded(s);
+      board.readFails = true;
+      clock = new Date(Date.now() + 20_000);
+      expect(await service.refreshForIssue(s.companyId, s.issueId)).toBe(0);
+      expect((await links())[0]!.status).toBe("pending");
+      await enableFlag(false);
+      board.readCalls.length = 0;
+      clock = new Date(Date.now() + 60_000);
+      await service.refreshForIssue(s.companyId, s.issueId);
+      await service.reconcile();
+      expect(board.readCalls).toHaveLength(0);
+    });
+
+    it("slow reconcile only reads links unchecked for 10 minutes, and is self-throttled", async () => {
+      await enableFlag();
+      const s = await seed();
+      await recorded(s);
+      board.put({ status: "withdrawn" });
+      clock = new Date(Date.now() + 60_000);
+      expect(await service.reconcile()).toBe(0);
+      expect(board.readCalls).toHaveLength(0);
+      clock = new Date(Date.now() + 11 * 60_000);
+      expect(await service.reconcile()).toBe(1);
+      expect((await links())[0]!.status).toBe("withdrawn");
+      board.readCalls.length = 0;
+      clock = new Date(clock.getTime() + 1000);
+      await service.reconcile();
+      expect(board.readCalls).toHaveLength(0);
     });
   });
 

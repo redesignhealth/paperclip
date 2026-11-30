@@ -42,6 +42,13 @@ export type BoardDecideOutcome =
   | { ok: false; reason: "content_changed" | "already_decided" | "not_found" | "forbidden" | "kind_not_delegable" | "unavailable"; status?: string };
 
 export interface BoardProposalClient {
+  /**
+   * Current proposals by id for the polling refresh. CONTRACT PENDING: the board's delegated-decision contract names no
+   * service read route (the agent reads its own proposals). This calls the route the design proposed
+   * (`POST /proposals/service-read`); until the board has it, it answers 404 and this returns null, so polling does
+   * nothing and a card only settles from the board's answer to a decision. Null means "could not read".
+   */
+  readProposals(ids: string[]): Promise<BoardProposalView[] | null>;
   decide(input: { proposalId: string; approverEmail: string; decision: "approve" | "reject"; expectedContentDigest: string }): Promise<BoardDecideOutcome>;
 }
 
@@ -137,6 +144,25 @@ export function createBoardProposalClient(options: {
   const doFetch = options.fetchImpl ?? tailnetAwareFetch;
 
   return {
+    async readProposals(ids) {
+      if (ids.length === 0) return [];
+      try {
+        const response = await doFetch(`${origin}/proposals/service-read`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ ids: ids.slice(0, 50) }),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          redirect: "error",
+        });
+        if (response.status !== 200) return null;
+        const body = asRecord(await response.json().catch(() => null));
+        const list = Array.isArray(body?.proposals) ? (body!.proposals as unknown[]) : null;
+        if (!list) return null;
+        return list.map((item) => parseBoardProposal({ structuredContent: item })).filter((v): v is BoardProposalView => v !== null);
+      } catch {
+        return null;
+      }
+    },
     async decide(input) {
       try {
         const response = await doFetch(`${origin}/proposals/${encodeURIComponent(input.proposalId)}/decide-delegated`, {
