@@ -193,6 +193,25 @@ export const heartbeatRuns = pgTable(
         table.id.desc(),
       )
       .concurrently(),
+    // Latest-run-for-issue lookups under row-level security. The jsonb `->>`
+    // operator is not LEAKPROOF, so the app role can never use an index on
+    // (context_snapshot ->> 'issueId'); these two use only leakproof quals.
+    companyIssueCreatedIdIdx: index("heartbeat_runs_company_issue_created_id_idx")
+      .on(
+        table.companyId,
+        table.issueId,
+        table.createdAt.desc().nullsLast(),
+        table.id.desc().nullsLast(),
+      )
+      .concurrently(),
+    companyNullIssueCreatedIdIdx: index("heartbeat_runs_company_null_issue_created_id_idx")
+      .on(
+        table.companyId,
+        table.createdAt.desc().nullsLast(),
+        table.id.desc().nullsLast(),
+      )
+      .where(sql`${table.issueId} IS NULL AND (${table.contextSnapshot} ->> 'issueId') IS NOT NULL`)
+      .concurrently(),
     companyCtxTaskCreatedIdx: index("heartbeat_runs_company_ctx_task_created_idx").on(
       table.companyId,
       sql`(${table.contextSnapshot} ->> 'taskId')`,

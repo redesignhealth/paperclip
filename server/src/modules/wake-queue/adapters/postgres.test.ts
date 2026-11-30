@@ -16,6 +16,7 @@ import {
 import type { WakeQueuePostgresAdapterDeps } from "./postgres.js";
 import { createReleaseIssueExecution } from "../application/use-cases.js";
 import type { TransactionScope } from "../application/ports.js";
+import { getLatestIssueRun } from "../../../services/recovery/latest-issue-run.js";
 
 // Proves the atomicity and company-scope properties the security review
 // requires: every mutation names `companyId` in its own SQL `WHERE` clause,
@@ -985,6 +986,112 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
     // All three finalize calls each still insert their own run row.
     expect(runs.map((run) => run.id).sort()).toEqual([runId, runA, runB, runC].sort());
+  });
+
+  // heartbeat_runs.issue_id is a FK to issues, but the BEFORE INSERT trigger
+  // `heartbeat_runs_set_scope_kind` (0313) derives it from the snapshot key and
+  // sets it only when the issue exists in the same company, NULL otherwise. So
+  // a bad snapshot issueId can never abort a wake insert. These tests pin that
+  // for the wake paths, and that the latest-run lookup still finds NULL rows.
+  describe("heartbeat_runs.issue_id on recovery and promoted-wake runs", () => {
+    const lookup = (companyId: string, key: string) => getLatestIssueRun(db, companyId, key);
+
+    async function seedKeys() {
+      const companyId = await seedCompany();
+      const otherCompanyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+      const foreignIssueId = await seedIssue({ companyId: otherCompanyId });
+      const sourceRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId }, status: "succeeded" });
+      const cases = [
+        { key: issueId.toUpperCase(), expected: issueId }, // (a) existing issue, uppercase key
+        { key: randomUUID(), expected: null }, // (b) well-formed uuid, no such issue
+        { key: foreignIssueId, expected: null }, // (b) another tenant's issue
+        { key: "not-a-uuid", expected: null }, // (c) non-uuid
+      ];
+      return { companyId, agentId, issueId, sourceRunId, cases };
+    }
+
+    async function expectRows(companyId: string, ids: string[], cases: Array<{ key: string; expected: string | null }>) {
+      const rows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+      cases.forEach((c, i) => {
+        const row = rows.find((r) => r.id === ids[i])!;
+        expect(row, c.key).toBeDefined();
+        expect(row.issueId, c.key).toBe(c.expected);
+        expect(row.scopeKind).toBe("issue");
+      });
+      for (let i = 1; i < cases.length; i++) {
+        // Rows without issue_id are found through the lookup's fallback branch.
+        expect((await lookup(companyId, cases[i]!.key))?.id).toBe(ids[i]);
+      }
+      expect((await lookup(companyId, cases[0]!.key))?.id).toBe(ids[0]);
+    }
+
+    it("finalizePromotedWake never aborts on a bad snapshot issueId, and issue_id is set only for an existing issue", async () => {
+      const { companyId, agentId, issueId, sourceRunId, cases } = await seedKeys();
+      const deferredAgent = { id: agentId, companyId, name: "CodexCoder", invokable: true };
+      const ids: string[] = [];
+      const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+      await adapter.withIssueExecutionLock({ companyId, runId: sourceRunId, now: new Date() }, async (locked, ports) => {
+        for (const c of cases) {
+          const wakeId = await seedDeferredWake({ companyId, agentId, issueId });
+          ids.push((await ports.transaction.finalizePromotedWake({
+            companyId, wakeId, deferredAgent, issue: locked.primaryIssue, finishingRun: locked.run,
+            contextSnapshot: { issueId: c.key }, reason: "issue_execution_promoted", source: "automation",
+            triggerDetail: null, payload: {}, responsibleUserId: "responsible-user", sessionBefore: null, now: new Date(),
+          })).id);
+        }
+        return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+      });
+      await expectRows(companyId, ids, cases);
+    });
+
+    it("queueImmediateRecoveryRun never aborts on a bad snapshot issueId, and issue_id is set only for an existing issue", async () => {
+      const { companyId, agentId, sourceRunId, cases } = await seedKeys();
+      const recoveryAgent = { id: agentId, companyId, name: "CodexCoder", invokable: true };
+      const ids: string[] = [];
+      const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+      await adapter.withIssueExecutionLock({ companyId, runId: sourceRunId, now: new Date() }, async (locked, ports) => {
+        for (const c of cases) {
+          ids.push((await ports.transaction.queueImmediateRecoveryRun({
+            companyId, issue: locked.primaryIssue, finishingRun: locked.run, recoveryAgent,
+            reason: "issue_continuation_needed", contextSnapshot: { issueId: c.key },
+            responsibleUserId: "responsible-user", sessionBefore: null, now: new Date(),
+          })).id);
+        }
+        return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+      });
+      await expectRows(companyId, ids, cases);
+    });
+
+    it("queueReviewParticipantRecoveryRun links the run to its loaded issue", async () => {
+      const { companyId, agentId, issueId, sourceRunId } = await seedKeys();
+      const recoveryAgent = { id: agentId, companyId, name: "CodexCoder", invokable: true };
+      const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+      let runId = "";
+      await adapter.withIssueExecutionLock({ companyId, runId: sourceRunId, now: new Date() }, async (locked, ports) => {
+        runId = (await ports.transaction.queueReviewParticipantRecoveryRun({
+          companyId, issue: locked.primaryIssue, finishingRun: locked.run, recoveryAgent, sessionBefore: null, now: new Date(),
+        })).id;
+        return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+      });
+      const row = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0];
+      expect(row?.issueId).toBe(issueId);
+      expect((await lookup(companyId, issueId))?.id).toBe(runId);
+    });
+
+    it("a disposition-repair style insert (snapshot key only, no issue_id column) is linked by the trigger and survives bad keys", async () => {
+      const { companyId, agentId, cases } = await seedKeys();
+      for (const c of cases) {
+        const id = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id, companyId, agentId, invocationSource: "automation", triggerDetail: "system", status: "scheduled_retry",
+          contextSnapshot: { issueId: c.key },
+        });
+        const row = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0];
+        expect(row?.issueId, c.key).toBe(c.expected);
+      }
+    });
   });
 
   it("locks the context issue and every sibling issue in id order, and two concurrent releases do not deadlock", async () => {

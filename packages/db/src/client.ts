@@ -567,6 +567,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0369_late_logan.sql",
   "0389_brainy_exodus.sql",
   "0395_heartbeat_runs_ctx_issue_created_id.sql",
+  "0396_heartbeat_runs_issue_leakproof_idx.sql",
 ]);
 
 async function applyPendingMigrationsManually(
