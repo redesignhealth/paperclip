@@ -32,7 +32,7 @@ import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "..
 import { buildLowTrustSourceTrust, isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillTool } from "../skill-tools.js";
-import { callProjectTool } from "../project-tools.js";
+import { advertisedToolInputSchema, assertOnlyIfProvisional, callProjectTool } from "../project-tools.js";
 import { isConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -307,7 +307,7 @@ export class PaperclipRunnerToolAuthority {
                   },
                 },
               }
-            : descriptor.inputSchema,
+            : advertisedToolInputSchema(descriptor.operationId, descriptor.inputSchema as Record<string, unknown>),
       }));
     // Keep the provider session's direct tool catalog stable across ordinary
     // and truncated external-chat turns. Execution still fails closed unless
@@ -784,7 +784,7 @@ export class PaperclipRunnerToolAuthority {
       case "create_task": return this.#createTask(input,
         (await captureRunIdentity(this.db, this.binding)).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);
-      case "set_task_title": return this.#setTaskTitle(input);
+      case "set_task_title": return this.#setTaskTitle(input, call.callId);
       case "set_task_monitor": return this.#setTaskMonitor(input);
       case "set_dependencies": return this.#setDependencies(input);
       case "register_deliverable": return this.#registerDeliverable(input);
@@ -1777,9 +1777,14 @@ export class PaperclipRunnerToolAuthority {
     return result;
   }
 
-  async #setTaskTitle(input: Record<string, unknown>): Promise<unknown> {
-    const titleInput = setIssueTitleSchema.parse(input);
-    requiredString(titleInput.idempotencyKey);
+  async #setTaskTitle(input: Record<string, unknown>, callId: string): Promise<unknown> {
+    assertOnlyIfProvisional(input);
+    const parsed = setIssueTitleSchema.parse(input);
+    // The key is optional for agents, but native calls carry a stable call id: derive the key from it so a replayed
+    // call still hits the receipt. Distinct calls have distinct ids, so this cannot replay a stale result.
+    const titleInput = parsed.idempotencyKey || !callId
+      ? parsed
+      : { ...parsed, idempotencyKey: `native-call:${createHash("sha256").update(callId).digest("hex")}` };
     // Use the shared title receipt so native and HTTP retries have the same
     // identity and cannot overwrite a later user edit when switching surfaces.
     const { result, publication } = await this.db.transaction(async (tx) => {

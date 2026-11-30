@@ -4,6 +4,28 @@ import { CAPABILITY_SEMANTIC_TOOL_CATALOG } from "../vendor/paperclip-runner/ind
 import { badRequest } from "../errors.js";
 
 export const PROJECT_TOOL_NAMES = ["create_project", "list_project_repositories", "list_projects"];
+type ToolInputSchema = Record<string, unknown>;
+
+/**
+ * The vendored catalog requires `idempotencyKey` for set_task_title, but the title API treats it as optional and
+ * the directive agents receive never mentions it. Advertise it as optional (title and onlyIfProvisional stay
+ * required: onlyIfProvisional defaults to false server-side, which would overwrite a user's title).
+ */
+export function advertisedToolInputSchema(operationId: string, schema: ToolInputSchema): ToolInputSchema {
+  if (operationId !== "set_task_title" || !Array.isArray(schema.required)) return schema;
+  return { ...schema, required: schema.required.filter(name => name !== "idempotencyKey") };
+}
+
+/**
+ * Execution must match the advertised schema: setIssueTitleSchema defaults onlyIfProvisional to false, which would
+ * overwrite a user-chosen title when an agent merely forgot the field. Shared by every surface that runs the tool.
+ */
+export function assertOnlyIfProvisional(args: Record<string, unknown>) {
+  if (typeof args.onlyIfProvisional !== "boolean") {
+    throw badRequest("set_task_title requires onlyIfProvisional: pass true to name a provisional title without overwriting a user's title, or false for an intentional rename");
+  }
+}
+
 export function projectToolDefinitions(workMode: string, includeTask = false) {
   return CAPABILITY_SEMANTIC_TOOL_CATALOG.filter(tool =>
     (PROJECT_TOOL_NAMES.includes(tool.operationId) || includeTask && ["create_task", "set_task_title"].includes(tool.operationId))
@@ -11,7 +33,7 @@ export function projectToolDefinitions(workMode: string, includeTask = false) {
   ).map(tool => ({ name: tool.operationId, description: tool.description,
     inputSchema: tool.operationId === "create_project"
       ? z.toJSONSchema(createProjectSchema.extend({ idempotencyKey: z.string().min(1).max(255) }))
-      : tool.inputSchema,
+      : advertisedToolInputSchema(tool.operationId, tool.inputSchema as ToolInputSchema),
   }));
 }
 
@@ -26,6 +48,9 @@ export async function callProjectTool(input: {
   let body: unknown;
   if (input.name === "set_task_title") {
     path = `/issues/${input.issueId}/title`;
+    // No derived key: without one the route is naturally idempotent (a repeat is changed:false), while a derived
+    // receipt key would replay a stale result after a user edit or an A -> B -> A rename within one run.
+    assertOnlyIfProvisional(args);
     body = setIssueTitleSchema.parse(args);
   } else if (input.name === "list_project_repositories") path = `/companies/${input.companyId}/project-repositories`;
   else if (page) {

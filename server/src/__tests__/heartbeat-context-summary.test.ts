@@ -25,9 +25,10 @@ describe("buildPaperclipTaskMarkdown", () => {
     expect(markdown).toContain("As one of your first tool calls");
     expect(markdown).toContain("Check the title tool result before claiming the title was saved");
     expect(markdown).not.toContain("rejected as credential material");
-    expect(markdown).toContain("new idempotency key if retrying with changed arguments");
+    expect(markdown).toContain("use a new one when retrying with changed arguments");
     expect(markdown).toContain("set_task_title");
     expect(markdown).toContain("onlyIfProvisional: true");
+    expect(markdown).toContain("idempotencyKey is optional; reuse the same key only when retrying the identical call");
     expect(buildPaperclipTaskMarkdown({ issue: { ...issue, titleNeedsGeneration: false } })).not.toContain("Task title directive");
     expect(buildPaperclipTaskMarkdown({ issue: { ...issue, conversationAgentId: "agent" } })).not.toContain("Task title directive");
   });
