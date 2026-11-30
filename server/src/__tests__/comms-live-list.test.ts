@@ -4,11 +4,11 @@ import { toCommsLiveList } from "../services/comms-live-list.js";
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
 
-function row(id: string, over: { lifecycleState?: string; status?: string; generation?: number; registered?: boolean; entry?: boolean } = {}) {
+function row(id: string, over: { lifecycleState?: string; status?: string; generation?: number; registered?: boolean; entry?: boolean; boardSub?: string } = {}) {
   const entry = {
     identityGeneration: over.generation,
     setup: { state: "ready" },
-    binding: over.registered === false ? null : { boardAgentId: "board-1", baseSub: "x", boardSub: "x" },
+    binding: over.registered === false ? null : { boardAgentId: "board-1", baseSub: "x", boardSub: over.boardSub ?? null },
   };
   return {
     id,
@@ -36,6 +36,9 @@ describe("toCommsLiveList", () => {
   });
   it("uses the -r2 sub for generation 2", () => {
     expect(toCommsLiveList([row(A, { generation: 2 })])[0].sub).toBe(`paperclip-agent-${A}-r2`);
+  });
+  it("prefers the boardSub stored at registration over the derived one", () => {
+    expect(toCommsLiveList([row(A, { generation: 2, boardSub: "paperclip-agent-legacy-key" })])[0].sub).toBe("paperclip-agent-legacy-key");
   });
   it("skips agents without a comms identity", () => {
     expect(toCommsLiveList([row(A, { entry: false }), row(B, { registered: false }), row(B)])).toEqual([
