@@ -2,12 +2,15 @@ import { readFileSync } from "node:fs";
 import type { Db } from "@paperclipai/db";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  MAX_TRACKED_RUNS,
+  RUN_PHASE_MARKS_TTL_MS,
   RUN_PHASE_TIMINGS_MESSAGE,
   clearRunPhaseMarks,
   computeRunPhaseTimings,
   environmentKindFromDriver,
   environmentKindFromTarget,
   logRunPhaseTimings,
+  markRunEnvironmentKindFromTarget,
   markRunPhase,
   peekRunPhaseMarks,
 } from "./run-phase-timings.js";
@@ -115,12 +118,71 @@ describe("markRunPhase", () => {
   });
 });
 
+describe("markRunEnvironmentKindFromTarget", () => {
+  beforeEach(() => clearRunPhaseMarks("run-e"));
+  it("a null/undefined target never downgrades a recorded sandbox kind", () => {
+    markRunPhase("run-e", { environmentKind: "sandbox" });
+    markRunEnvironmentKindFromTarget("run-e", null);
+    markRunEnvironmentKindFromTarget("run-e", undefined);
+    expect(peekRunPhaseMarks("run-e")?.environmentKind).toBe("sandbox");
+  });
+  it("a null target defaults to local only when nothing is recorded", () => {
+    markRunEnvironmentKindFromTarget("run-e", null);
+    expect(peekRunPhaseMarks("run-e")?.environmentKind).toBe("local");
+  });
+  it("a concrete target overrides the recorded kind", () => {
+    markRunPhase("run-e", { environmentKind: "local" });
+    markRunEnvironmentKindFromTarget("run-e", { kind: "remote", transport: "sandbox" });
+    expect(peekRunPhaseMarks("run-e")?.environmentKind).toBe("sandbox");
+  });
+});
+
+describe("run mark pruning", () => {
+  it("expires entries older than the TTL when any run is marked", () => {
+    markRunPhase("prune-old", { adapterType: "x" }, { nowMs: 1_000 });
+    markRunPhase("prune-new", { adapterType: "y" }, { nowMs: 1_000 + RUN_PHASE_MARKS_TTL_MS + 1 });
+    expect(peekRunPhaseMarks("prune-old")).toBeUndefined();
+    expect(peekRunPhaseMarks("prune-new")).toBeDefined();
+    clearRunPhaseMarks("prune-new");
+  });
+  it("keeps entries within the TTL and bounds the map size", () => {
+    markRunPhase("prune-0", { adapterType: "x" }, { nowMs: 1_000 });
+    for (let i = 1; i <= MAX_TRACKED_RUNS; i++) markRunPhase(`prune-${i}`, { adapterType: "x" }, { nowMs: 2_000 });
+    expect(peekRunPhaseMarks("prune-0")).toBeUndefined();
+    expect(peekRunPhaseMarks(`prune-${MAX_TRACKED_RUNS}`)).toBeDefined();
+    for (let i = 1; i <= MAX_TRACKED_RUNS; i++) clearRunPhaseMarks(`prune-${i}`);
+  });
+});
+
+describe("per-attempt marks", () => {
+  const source = readFileSync(new URL("./workspace-preparation.ts", import.meta.url), "utf8");
+  it("preparation resets the run's marks before recording the first mark of a pass", () => {
+    const reset = source.indexOf("clearRunPhaseMarks(run.id);");
+    const first = source.indexOf("markRunPhase(run.id, {\n    adapterType");
+    if (reset === -1) throw new Error("clearRunPhaseMarks(run.id) not found in workspace-preparation.ts");
+    if (first === -1) throw new Error("first markRunPhase marker not found in workspace-preparation.ts");
+    expect(reset).toBeLessThan(first);
+  });
+  it("a second pass does not inherit the first pass's agent start mark", () => {
+    markRunPhase("run-att", { podRequestedAtMs: 1, agentStartedAtMs: 5 }, { keepExisting: true });
+    clearRunPhaseMarks("run-att");
+    markRunPhase("run-att", { podRequestedAtMs: 100 });
+    markRunPhase("run-att", { agentStartedAtMs: 150 }, { keepExisting: true });
+    expect(peekRunPhaseMarks("run-att")).toMatchObject({ podRequestedAtMs: 100, agentStartedAtMs: 150 });
+    clearRunPhaseMarks("run-att");
+  });
+});
+
 describe("dispatch path instrumentation guard", () => {
   const source = readFileSync(new URL("./runtime-execution.ts", import.meta.url), "utf8");
   it("onTaskDispatched is synchronous and never writes process_started_at (watchdog baseline)", () => {
-    const start = source.indexOf("onTaskDispatched: () => {");
-    expect(start).toBeGreaterThan(-1);
-    const body = source.slice(start, source.indexOf("runnerExecutionTarget: executionTarget", start));
+    const startMarker = "onTaskDispatched: () => {";
+    const endMarker = "runnerExecutionTarget: executionTarget";
+    const start = source.indexOf(startMarker);
+    if (start === -1) throw new Error(`guard start marker not found in runtime-execution.ts: ${startMarker}`);
+    const end = source.indexOf(endMarker, start);
+    if (end === -1) throw new Error(`guard end marker not found after start marker in runtime-execution.ts: ${endMarker}`);
+    const body = source.slice(start, end);
     expect(body).not.toMatch(/await|async|processStartedAt|db\./);
     expect(body).toContain("keepExisting: true");
   });

@@ -45,33 +45,63 @@ export interface RunPhaseTimings {
 
 type TimingRun = Pick<HeartbeatRun, "createdAt" | "startedAt" | "processStartedAt" | "finishedAt">;
 
-const MAX_TRACKED_RUNS = 2_000;
-const marksByRun = new Map<string, RunPhaseMarks>();
+export const MAX_TRACKED_RUNS = 2_000;
+/** Longer than any plausible run; entries older than this belong to runs finalized elsewhere. */
+export const RUN_PHASE_MARKS_TTL_MS = 6 * 60 * 60 * 1_000;
+const marksByRun = new Map<string, { marks: RunPhaseMarks; touchedAtMs: number }>();
 
-export function markRunPhase(runId: string, patch: RunPhaseMarks, options: { keepExisting?: boolean } = {}) {
+/** Drop expired entries, then the least recently inserted until within the size bound. */
+export function pruneRunPhaseMarks(nowMs: number = Date.now()) {
+  for (const [runId, entry] of marksByRun) {
+    if (nowMs - entry.touchedAtMs > RUN_PHASE_MARKS_TTL_MS) marksByRun.delete(runId);
+  }
+  while (marksByRun.size > MAX_TRACKED_RUNS) {
+    const oldest = marksByRun.keys().next().value;
+    if (oldest === undefined) break;
+    marksByRun.delete(oldest);
+  }
+}
+
+export function markRunPhase(
+  runId: string,
+  patch: RunPhaseMarks,
+  options: { keepExisting?: boolean; nowMs?: number } = {},
+) {
   try {
-    const existing = marksByRun.get(runId);
-    const next: RunPhaseMarks = { ...(existing ?? {}) };
+    const nowMs = options.nowMs ?? Date.now();
+    const next: RunPhaseMarks = { ...(marksByRun.get(runId)?.marks ?? {}) };
     for (const [key, value] of Object.entries(patch) as Array<[keyof RunPhaseMarks, unknown]>) {
       if (value === undefined) continue;
       if (options.keepExisting && next[key] !== undefined) continue;
       (next as Record<string, unknown>)[key] = value;
     }
     marksByRun.delete(runId);
-    marksByRun.set(runId, next);
-    // Bound memory if a run never reaches a terminal write on this process.
-    while (marksByRun.size > MAX_TRACKED_RUNS) {
-      const oldest = marksByRun.keys().next().value;
-      if (oldest === undefined) break;
-      marksByRun.delete(oldest);
-    }
+    marksByRun.set(runId, { marks: next, touchedAtMs: nowMs });
+    // Bound memory for runs finalized by another process (no terminal write here).
+    pruneRunPhaseMarks(nowMs);
   } catch {
     // Observability must never affect the run.
   }
 }
 
+/**
+ * Record the environment kind from a resolved execution target. A missing target
+ * carries no information: it never downgrades a kind already recorded, and only
+ * defaults to local when nothing was recorded.
+ */
+export function markRunEnvironmentKindFromTarget(
+  runId: string,
+  target: { kind: string; transport?: string } | null | undefined,
+) {
+  if (!target) {
+    markRunPhase(runId, { environmentKind: "local" }, { keepExisting: true });
+    return;
+  }
+  markRunPhase(runId, { environmentKind: environmentKindFromTarget(target) });
+}
+
 export function peekRunPhaseMarks(runId: string): RunPhaseMarks | undefined {
-  return marksByRun.get(runId);
+  return marksByRun.get(runId)?.marks;
 }
 
 export function clearRunPhaseMarks(runId: string) {
@@ -154,7 +184,7 @@ export async function logRunPhaseTimings(
   run: HeartbeatRun,
   deps: { log?: Pick<typeof logger, "info"> } = {},
 ): Promise<void> {
-  const marks = marksByRun.get(run.id);
+  const marks = marksByRun.get(run.id)?.marks;
   marksByRun.delete(run.id);
   try {
     let adapterType = marks?.adapterType ?? null;
