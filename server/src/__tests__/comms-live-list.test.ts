@@ -40,6 +40,12 @@ describe("toCommsLiveList", () => {
   it("prefers the boardSub stored at registration over the derived one", () => {
     expect(toCommsLiveList([row(A, { generation: 2, boardSub: "paperclip-agent-legacy-key" })])[0].sub).toBe("paperclip-agent-legacy-key");
   });
+  it("keeps mid-termination states active until terminated", () => {
+    expect(toCommsLiveList([row(A, { lifecycleState: "terminating" }), row(B, { lifecycleState: "cleaning_up" })]).map((e) => e.status)).toEqual(["active", "active"]);
+  });
+  it("treats status terminated as terminated even when the lifecycle state lags", () => {
+    expect(toCommsLiveList([row(A, { lifecycleState: "ready", status: "terminated" })])[0].status).toBe("terminated");
+  });
   it("skips agents without a comms identity", () => {
     expect(toCommsLiveList([row(A, { entry: false }), row(B, { registered: false }), row(B)])).toEqual([
       { sub: `paperclip-agent-${B}`, status: "active" },
