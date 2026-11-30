@@ -15121,6 +15121,39 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     ).toHaveLength(3);
   });
 
+  it("replies once in Slack when a sender who cannot direct the agent is rejected, and never to an authorized sender", async () => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, service } = await configuredSlackEndpoint(fixture, { allowUnlinkedPeople: false, linkedBoardUser: true });
+    const [agent] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, fixture.assignedAgentId));
+    const expected = `Message not actioned. You are not authorized to assign tasks to ${agent.name}`;
+    const stranger = makeThread({ channelId: "D-STRANGER", id: "slack:D-STRANGER:", isDM: true });
+    const send = (thread: ReturnType<typeof makeThread>, id: string, userId: string) =>
+      deliverMessage({
+        callbacks, endpointId: endpoint.id, thread: thread.thread, trigger: "direct_message",
+        message: makeMessage({ id, text: "please do work", userId }),
+      });
+    await send(stranger, "1740000001.000100", "U-STRANGER");
+    await send(stranger, "1740000001.000100", "U-STRANGER");
+    await expect.poll(() => stranger.post.mock.calls.length, { timeout: 10_000 }).toBe(1);
+    expect(stranger.post).toHaveBeenCalledWith(expected);
+    await send(stranger, "1740000001.000100", "U-STRANGER");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(stranger.post).toHaveBeenCalledTimes(1);
+    expect(await service.listConversations(endpoint.id)).toEqual([]);
+    expect((await readChatDeliveriesByEndpointId(endpoint.id)).map((row) => row.state)).toEqual(["filtered"]);
+
+    await send(stranger, "1740000002.000100", "U-STRANGER");
+    await expect.poll(() => stranger.post.mock.calls.length, { timeout: 10_000 }).toBe(2);
+
+    const member = makeThread({ channelId: "D-MEMBER", id: "slack:D-MEMBER:", isDM: true });
+    await send(member, "1740000003.000100", "UBOARD");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(member.post.mock.calls.filter(([text]) => text === expected)).toEqual([]);
+    expect(await service.listConversations(endpoint.id)).toHaveLength(1);
+
+    await service.shutdown();
+  });
+
   it("uses GitHub numeric user ids for linked authority and rechecks membership on every follow-up", async () => {
     const fixture = await seedCompany();
     const { callbacks, endpoint, service, wakeup } =

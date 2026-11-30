@@ -65,6 +65,7 @@ import { createSlackTaskAuthorityRegistration } from "./chat-channels/slack/task
 import { createGitHubPublicationPolicy } from "./chat-channels/github/publication-policy.js";
 import { createTelegramAttachmentFailure } from "./chat-channels/telegram/attachment-failure.js";
 import { createSlackCommands } from "./chat-channels/slack/commands.js";
+import { createSlackUnauthorizedReply, slackUnauthorizedReplyApplies } from "./chat-channels/slack/unauthorized-reply.js";
 import { createTelegramCommands, telegramInboundControls, telegramGuidanceResponse, telegramForumControlResponse } from "./chat-channels/telegram/commands.js";
 import { createTeamsFileDelivery } from "./chat-channels/microsoft-teams/file-delivery.js";
 import { createGitHubSetupSecret } from "./chat-channels/github/setup-secret.js";
@@ -867,6 +868,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { reconcileDiscordCommands, handleDiscordNativeCommand } = createDiscordCommands(db, { endpointRecord, runtimeContextForRecord, runtimeGeneration, credentialFingerprint, resolveCredentialRefs, fetchImpl, withCredentialMutationLease, runtimeCallbackRecord, ensurePrincipal, runtimeCallbackEndpoint, nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization, getDiscordGatewayOwnership: (endpointId) => discordGatewayOwnerships.get(endpointId), discordGatewayRuntimeIsCurrent, stageAuthorizedTaskControlPublication, scheduleMessageProcessing, processPendingPublications });
   const { latestSlackDmControlThreadId, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, processSlackTaskStart, processPendingSlackTaskStarts } = createSlackTaskStart(db, { endpointRecord, runtimeGeneration, credentialFingerprint, invalidateRuntime, runtimeFor, processMessage, runtimeContextForRecord, redactError, withCredentialMutationLease, sponsorAllowsGuest, nonDirectDestinationAllowed, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, get slackTaskAdmissionClaimBarrier() { return options.slackTaskAdmissionClaimBarrier; }, maxErrorText: MAX_ERROR_TEXT });
   const { resolveSlackTaskStart } = createSlackTaskStartResolution(db, { endpointRecord, withCredentialMutationLease, runtimeFor, runtimeContextForRecord, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, sponsorAllowsGuest, nonDirectDestinationAllowed, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
+  const { replyToUnauthorizedSender } = createSlackUnauthorizedReply({ db, stageProviderEffect, scheduleProviderEffect, endpointRecord, redactError });
   const { processPendingSlackBoardMessages } = createSlackBoardMessages(db, { endpointRecord, resolveCredentials, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { handleSlackSlashCommand } = createSlackCommands(db, {
     runtime, runtimeFor, handleSdkMessage, stageProviderEffect, scheduleProviderEffect, ensurePrincipal,
@@ -1879,6 +1881,31 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             })
             .where(eq(chatDeliveries.id, activeDelivery.id));
         });
+        if (
+          slackUnauthorizedReplyApplies({
+            provider: endpoint.provider,
+            addressed,
+            endpointAllowed,
+            destinationAllowed,
+            principalAllowed,
+            author: message.author,
+          })
+        ) {
+          await replyToUnauthorizedSender({
+            endpoint,
+            thread,
+            deliveryId: activeDelivery.id,
+            resourceId: resource?.id,
+            runtimeContext: async () =>
+              runtimeContext ??
+              runtimeContextForRecord(
+                (await endpointRecord(endpoint.id)) ??
+                  (() => {
+                    throw new Error("Chat endpoint is unavailable");
+                  })(),
+              ),
+          });
+        }
         return;
       }
 
@@ -2410,6 +2437,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         return { actorUserId: taskUserId, comment, conversation, issue, receiptActionId };
       };
+      let principalRevokedAtCommit = false;
       const taskMutation = await db.transaction(async (tx) => {
         // Admission and durable task mutation are separate so the provider
         // webhook can return inside its response budget. Take the endpoint and
@@ -2476,6 +2504,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           !destinationStillAllowed ||
           !currentPrincipalAuthorization.allowed
         ) {
+          principalRevokedAtCommit = slackUnauthorizedReplyApplies({
+            provider: currentEndpoint.provider,
+            addressed,
+            endpointAllowed: endpointStillAllowed && mentionStillAllowed,
+            destinationAllowed: destinationStillAllowed,
+            principalAllowed: currentPrincipalAuthorization.allowed,
+            author: message.author,
+          });
           const filteredAt = new Date();
           await notifyChatDeliveryWork(tx);
           await tx
@@ -2560,7 +2596,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           currentPrincipalAuthorization.userId,
         );
       });
-      if (!taskMutation) return;
+      if (!taskMutation) {
+        if (principalRevokedAtCommit) {
+          await replyToUnauthorizedSender({
+            endpoint,
+            thread,
+            deliveryId: activeDelivery.id,
+            resourceId: resource?.id,
+            runtimeContext: async () =>
+              runtimeContext ??
+              runtimeContextForRecord(
+                (await endpointRecord(endpoint.id)) ??
+                  (() => {
+                    throw new Error("Chat endpoint is unavailable");
+                  })(),
+              ),
+          });
+        }
+        return;
+      }
       // Slack's eyes mean the authorized message has been durably received.
       // Dispatch immediately after commit, independently of file downloads,
       // subscriptions and scheduler admission. The durable action owns retry;
