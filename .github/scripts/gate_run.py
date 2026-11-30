@@ -254,22 +254,23 @@ def run(
             return out
         return Outcome("pending", out.title, out.summary + "\nPassed; waiting for the other gate before concluding success.")
 
-    def argus_for(key: str | None) -> argus_verdict.ArgusResult:
+    def argus_for(key: str) -> argus_verdict.ArgusResult:
+        result = argus_check(pr_number, sha, key)
+        if not (sync.state == "sync" and result.state == "pending" and result.code in ("MISSING_REVIEW", "STALE_REVIEW")):
+            # Any ordinary round recorded for this head (APPROVE, BLOCKING, running, malformed) decides alone, also for
+            # a sync-shaped head: a BLOCKING review is never bypassed by the sync paths below.
+            return result
         if sync_empty:
-            # A merge-only head whose recomputed resolution diff is byte-for-byte empty (clean merges, no fix
-            # commits): nothing of ours is left to review, so there is no Argus call. The shape and the recompute
-            # are bound to this exact head (sync.head == sha, and every evaluation re-reads the live head).
+            # No ordinary round, and a merge-only head whose recomputed resolution diff is byte-for-byte empty (clean
+            # merges, no fix commits): nothing of ours is left to review, so no review is required. The shape and the
+            # recompute are bound to this exact head (sync.head == sha, and every evaluation re-reads the live head).
             return argus_verdict.ArgusResult(
                 "approve", "EMPTY_RESOLUTION_DIFF", f"{sha[:7]} is a clean upstream merge with an empty resolution diff."
             )
-        result = argus_check(pr_number, sha, key or "")
-        if sync.state == "sync" and result.state == "pending" and result.code in ("MISSING_REVIEW", "STALE_REVIEW"):
-            # No ordinary round exists for this head. Any ordinary round (APPROVE, BLOCKING, running, malformed)
-            # decides alone; a supplied-diff approval is consulted only here and only for a sync-shaped head.
-            return supplied_check(pr_number, sha, key or "", sync.digest)
-        return result
+        # A supplied-diff approval is consulted only here and only for a sync-shaped head.
+        return supplied_check(pr_number, sha, key, sync.digest)
 
-    def evaluate(key: str | None) -> tuple[argus_verdict.ArgusResult, ci_aggregate.CiResult]:
+    def evaluate(key: str) -> tuple[argus_verdict.ArgusResult, ci_aggregate.CiResult]:
         fresh = read.get(pr_path)
         why = gate_lib.pr_ineligibility(fresh, expected_head=sha)
         if why is not None:
@@ -285,7 +286,7 @@ def run(
         )
 
     try:
-        key = None if sync_empty else fetch_key()
+        key = fetch_key()
         argus, ci = evaluate(key)
         if not (argus.passed and ci.state == "SUCCESS"):
             # A success is concluded only after the second, fresh evaluation below: a half-passing

@@ -568,21 +568,29 @@ class SyncGateTests(unittest.TestCase):
                 self.assertEqual(h.supplied_calls, [])
                 self.assertEqual(h.posts("/issues/7/comments"), [])
 
-    def test_clean_merge_passes_with_no_argus_call_and_no_key(self):
-        h = Harness(sync=SYNC_EMPTY, argus=(AssertionError("no Argus call"),), key=AssertionError("no key"))
+    def test_clean_merge_passes_without_a_review_when_no_ordinary_round_exists(self):
+        h = Harness(sync=SYNC_EMPTY, argus=(NO_ROUND,))
         self.assertEqual(h.run(), 0)
         self.assertEqual(h.app.conclusions(), {"argus-gate": ("completed", "success"), "ci-aggregate": ("completed", "success")})
-        self.assertFalse([e for e in h.log if e[0] in ("argus", "key")])
         self.assertEqual(h.supplied_calls, [])
         self.assertEqual(h.posts("/issues/7/comments"), [])
 
+    def test_clean_merge_never_bypasses_an_ordinary_round_for_the_head(self):
+        for res in (av.ArgusResult("blocking", "VERDICT_BLOCKING", "x"), av.ArgusResult("pending", "NON_TERMINAL_ROUND", "x"),
+                    av.ArgusResult("error", "INVALID_VERDICT", "x"), av.ArgusResult("error", "ARGUS_API_HTTP_500", "x")):
+            with self.subTest(code=res.code):
+                h = Harness(sync=SYNC_EMPTY, argus=(res,))
+                h.run()
+                self.assertNotIn(("completed", "success"), h.app.conclusions().values())
+                self.assertEqual(h.supplied_calls, [])
+
     def test_clean_merge_still_needs_green_ci(self):
-        h = Harness(sync=SYNC_EMPTY, cis=(ci.CiResult("FAILURE", "X", "no"),))
+        h = Harness(sync=SYNC_EMPTY, argus=(NO_ROUND,), cis=(ci.CiResult("FAILURE", "X", "no"),))
         h.run()
         self.assertNotIn(("completed", "success"), h.app.conclusions().values())
 
     def test_a_clean_merge_result_never_concludes_success_for_a_head_that_moved(self):
-        h = Harness(heads=(SHA, SHA, SHA2), sync=SYNC_EMPTY)
+        h = Harness(heads=(SHA, SHA, SHA2), sync=SYNC_EMPTY, argus=(NO_ROUND,))
         self.assertEqual(h.run(), 0)
         for _, _, body in h.app.writes:
             if isinstance(body, dict) and body.get("conclusion"):

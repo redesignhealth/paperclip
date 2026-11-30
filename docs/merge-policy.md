@@ -50,7 +50,8 @@ the machine gate is live.
   then gets the supplied-diff disclosure comment. A null, malformed or different digest, a failed fetch or any tool
   error is non-success. An `APPROVE-DIFF` never counts for a PR that is not sync-shaped.
 - **Empty.** A merge-only head whose recomputed document is byte-equal to the empty document (clean merges, no fix
-  commits, no mechanical lines) passes `argus-gate` with no Argus call. `ci-aggregate` still applies.
+  commits, no mechanical lines) passes `argus-gate` without a review, provided no ordinary Argus round exists for that
+  head: a `BLOCKING` or unfinished ordinary round still decides. `ci-aggregate` still applies.
 
 What this does not cover:
 
