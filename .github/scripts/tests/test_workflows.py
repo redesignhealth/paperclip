@@ -363,18 +363,26 @@ class FactoryAutoMergeWiringTests(unittest.TestCase):
         self.assertNotIn("run", {k for s in steps(job) for k in s})  # no shell step at all
         self.assertEqual(job["outputs"], {"facts": "${{ steps.inspect.outputs.facts }}"})
 
-    def test_merge_needs_inspect_and_fails_closed_without_it(self):
+    def test_inspect_runs_only_with_the_sync_switch_on(self):
+        cond = self.jobs["inspect"]["if"]
+        self.assertIn("vars.FACTORY_SYNC_AUTO_MERGE_ENABLED == 'true'", cond)
+        self.assertIn("vars.FACTORY_AUTO_MERGE_DISABLED != 'true'", cond)
+
+    def test_merge_tolerates_a_skipped_inspect_only_with_the_switch_off_and_never_a_failed_one(self):
         job = self.jobs["merge"]
         self.assertEqual(job["needs"], "inspect")
-        self.assertIn("needs.inspect.result == 'success'", job["if"])
-        self.assertIn("vars.FACTORY_AUTO_MERGE_DISABLED != 'true'", job["if"])
-        self.assertIn("vars.FACTORY_AUTO_MERGE_DISABLED != 'true'", self.jobs["inspect"]["if"])
+        cond = " ".join(job["if"].split())
+        self.assertIn("!cancelled()", cond)  # a skipped need must not skip the merge job
+        self.assertIn("vars.FACTORY_AUTO_MERGE_DISABLED != 'true'", cond)
+        self.assertIn("(needs.inspect.result == 'success' || (needs.inspect.result == 'skipped' && vars.FACTORY_SYNC_AUTO_MERGE_ENABLED != 'true'))", cond)
+        self.assertNotIn("failure", cond)
 
     def test_sync_switch_is_a_variable_read_exactly_and_defaults_off(self):
         env = next(s["env"] for s in steps(self.jobs["merge"]) if "env" in s and "SYNC_ENABLED" in s["env"])
         self.assertEqual(env["SYNC_ENABLED"], "${{ vars.FACTORY_SYNC_AUTO_MERGE_ENABLED }}")
         self.assertIn("process.env.SYNC_ENABLED === 'true'", self.script("merge"))
-        self.assertNotIn("FACTORY_SYNC_AUTO_MERGE_ENABLED", self.jobs["merge"]["if"])  # off is decided in the pure function
+        # the merge job's `if` reads it only to tolerate a skipped inspect; the on/off decision itself is in the pure function
+        self.assertEqual(self.jobs["merge"]["if"].count("FACTORY_SYNC_AUTO_MERGE_ENABLED"), 1)
 
     def test_merge_method_comes_from_the_decision_and_is_pinned_to_the_head(self):
         script = self.script("merge")

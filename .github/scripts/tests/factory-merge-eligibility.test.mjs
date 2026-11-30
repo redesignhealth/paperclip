@@ -27,11 +27,9 @@ const check = (name, over = {}) => ({
   id: 1, name, status: 'completed', conclusion: 'success', app: { id: 5166579 }, ...over,
 });
 const green = () => [check('argus-gate', { id: 1 }), check('ci-aggregate', { id: 2 })];
-// TECH-9833: the commit shape of the head is a required input (an unknown shape is retried, never merged), so the
-// ordinary-PR helper supplies "known not to be a sync shape". This is the one change to the pre-existing tests.
 const notSync = (head = SHA) => ({ state: 'not-sync', head, reason: 'NO_MERGE_COMMIT' });
 const base = (over = {}) => ({
-  pr: pr(), repo: REPO, files: ['packages/shared/src/x.ts'], checkRuns: green(), disabled: false, sync: notSync(), ...over,
+  pr: pr(), repo: REPO, files: ['packages/shared/src/x.ts'], checkRuns: green(), disabled: false, ...over,
 });
 
 test('a clean factory PR with both gate checks green is merged', () => {
@@ -153,12 +151,28 @@ test('sync: enabled and every condition holds -> a MERGE COMMIT merge', () => {
   assert.equal(r.mergeMethod, 'merge');
 });
 
-test('sync: a non-sync factory PR still squashes', () => {
-  for (const syncEnabled of [false, true]) {
-    const r = evaluateFactoryPr(base({ syncEnabled }));
-    assert.equal(r.action, 'merge');
+test('sync: switch off and NO facts -> an ordinary factory PR squashes exactly as on master (sync is never consulted)', () => {
+  for (const extra of [{}, { syncEnabled: false }, { syncEnabled: undefined, sync: undefined }, { sync: 'garbage' }, { sync: syncFacts() }]) {
+    const r = evaluateFactoryPr(base(extra));
+    assert.equal(r.action, 'merge', JSON.stringify(extra));
     assert.equal(r.mergeMethod, 'squash');
+    assert.equal(r.reason, 'all conditions hold');
   }
+});
+
+test('sync: switch on and NO facts -> retry; with known not-sync facts an ordinary PR squashes', () => {
+  assert.equal(evaluateFactoryPr(base({ syncEnabled: true })).action, 'retry');
+  const r = evaluateFactoryPr(base({ syncEnabled: true, sync: notSync() }));
+  assert.equal(r.action, 'merge');
+  assert.equal(r.mergeMethod, 'squash');
+});
+
+test('sync: an ordinary hold carries no sync marker (so its comment marker is unchanged); a sync hold does', () => {
+  const ordinary = evaluateFactoryPr(base({ files: ['.github/x.yml'] }));
+  assert.equal(ordinary.action, 'hold');
+  assert.equal(ordinary.sync, undefined);
+  const syncHold = evaluateFactoryPr(syncBase({ sync: syncFacts({ upstream_held_changed: true }) }));
+  assert.equal(syncHold.sync, true);
 });
 
 test('sync: global off switch wins over the enable switch', () => {
@@ -166,38 +180,26 @@ test('sync: global off switch wins over the enable switch', () => {
   assert.match(evaluateFactoryPr(syncBase({ disabled: true })).reason, /off switch/);
 });
 
-test('sync: a sync-shaped head is never squashed, on any branch, with the switch on or off', () => {
+test('sync: with the switch ON a sync-shaped head is never squashed, on any branch', () => {
+  // (With the switch off the shape is not inspected at all, so this protection exists only with it on.)
   const branches = [SYNC_REF, 'factory/DAN-1', 'factory/sync-123', 'factory/upstream-sync/x', 'factory/upstream-sync/' + 'B'.repeat(40)];
   for (const ref of branches) {
-    for (const syncEnabled of [false, true]) {
-      const r = evaluateFactoryPr(syncBase({ pr: syncPr({ head: { ref, sha: SHA, repo: { full_name: REPO } } }), syncEnabled }));
-      assert.notEqual(r.mergeMethod, 'squash', `${ref} ${syncEnabled}`);
-      if (ref !== SYNC_REF || !syncEnabled) assert.equal(r.action, 'skip', `${ref} ${syncEnabled}`);
-    }
+    const r = evaluateFactoryPr(syncBase({ pr: syncPr({ head: { ref, sha: SHA, repo: { full_name: REPO } } }) }));
+    assert.notEqual(r.mergeMethod, 'squash', ref);
+    if (ref !== SYNC_REF) assert.equal(r.action, 'skip', ref);
   }
 });
 
-test('sync: a non-sync head never gets a merge commit, on a sync-named branch or any other', () => {
-  for (const ref of [SYNC_REF, 'factory/sync-123', 'factory/upstream-sync/x', 'factory/DAN-1']) {
-    const r = evaluateFactoryPr(syncBase({ pr: syncPr({ head: { ref, sha: SHA, repo: { full_name: REPO } } }), sync: notSync() }));
-    assert.notEqual(r.mergeMethod, 'merge', ref);
-    if (ref.startsWith('factory/DAN')) assert.equal(r.mergeMethod, 'squash');
-    else {
-      assert.equal(r.action, 'skip', ref);
-      assert.match(r.reason, /not sync-shaped/);
-    }
-  }
-});
-
-test('sync: an unknown shape is retried, never merged (missing, wrong head, malformed)', () => {
-  const bad = [undefined, null, 'sync', {}, { state: 'sync' }, syncFacts({ head: 'c'.repeat(40) }), notSync('c'.repeat(40)),
-    syncFacts({ mechanical_ok: 'yes' }), syncFacts({ paths_ok: undefined }), syncFacts({ resolution_paths: 'x' }),
-    syncFacts({ resolution_paths: ['ok.ts', 'bad;rm -rf.ts'] }), syncFacts({ resolution_paths: ['a\nb'] }),
-    syncFacts({ paths_ok: false, resolution_paths: ['smuggled.ts'] }), { state: 'unavailable', head: SHA }];
-  for (const sync of bad) {
-    for (const input of [syncBase({ sync }), base({ sync })]) {
-      const r = evaluateFactoryPr(input);
-      assert.equal(r.action, 'retry', JSON.stringify(sync));
+test('sync: a non-sync head never gets a merge commit (switch on or off), on a sync-named branch or any other', () => {
+  for (const syncEnabled of [false, true]) {
+    for (const ref of [SYNC_REF, 'factory/sync-123', 'factory/upstream-sync/x', 'factory/DAN-1']) {
+      const r = evaluateFactoryPr(syncBase({ pr: syncPr({ head: { ref, sha: SHA, repo: { full_name: REPO } } }), sync: notSync(), syncEnabled }));
+      assert.notEqual(r.mergeMethod, 'merge', ref);
+      if (ref.startsWith('factory/DAN')) assert.equal(r.mergeMethod, 'squash');
+      else {
+        assert.equal(r.action, 'skip', ref);
+        if (syncEnabled) assert.match(r.reason, /not sync-shaped/);
+      }
     }
   }
 });

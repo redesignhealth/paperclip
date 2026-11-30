@@ -61,11 +61,14 @@ jobs:
   # TECH-9833. Unprivileged (contents: read only): decides each candidate's COMMIT SHAPE and, for a sync-shaped head, the
   # paths our side changed, from git objects fetched into a scratch repository by the gate's own script. No PR code is
   # checked out or run; the merge job reads back only the strictly validated result (factory-sync-facts.mjs).
+  # Runs ONLY with FACTORY_SYNC_AUTO_MERGE_ENABLED exactly `true`. With it unset this job is skipped and the merge job below
+  # behaves exactly as it did before TECH-9833: no dependency on this job.
   inspect:
     if: |
       github.ref == 'refs/heads/master' &&
       github.repository_id == '1326789272' &&
       vars.FACTORY_AUTO_MERGE_DISABLED != 'true' &&
+      vars.FACTORY_SYNC_AUTO_MERGE_ENABLED == 'true' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -116,13 +119,15 @@ jobs:
 
   merge:
     needs: inspect
-    # A failed or skipped inspect means no merge at all, ordinary PRs included: the shape of a head must be known before
-    # any merge method is chosen. The schedule retries.
+    # Switch off (variable not exactly `true`): inspect is skipped and this job runs as before. Switch on: a failed or
+    # skipped inspect means no merge at all, ordinary PRs included, because the shape of a head must be known before any
+    # merge method is chosen. The schedule retries. `!cancelled()` keeps a skipped need from skipping this job.
     if: |
+      !cancelled() &&
       github.ref == 'refs/heads/master' &&
       github.repository_id == '1326789272' &&
       vars.FACTORY_AUTO_MERGE_DISABLED != 'true' &&
-      needs.inspect.result == 'success' &&
+      (needs.inspect.result == 'success' || (needs.inspect.result == 'skipped' && vars.FACTORY_SYNC_AUTO_MERGE_ENABLED != 'true')) &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -206,11 +211,12 @@ jobs:
 
                 if (result.action === 'hold') {
                   if (dryRun) continue;
-                  const marker = `<!-- factory-auto-merge-hold ${require('crypto').createHash('sha1').update([result.reason, ...new Set(result.paths)].sort().join('\n')).digest('hex')} -->`;
+                  const marker = `<!-- factory-auto-merge-hold ${require('crypto').createHash('sha1').update((result.sync ? [result.reason, ...new Set(result.paths)] : [...new Set(result.paths)]).sort().join('\n')).digest('hex')} -->`;
                   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: c.number, per_page: 100 });
                   if (!comments.some(x => x.body?.includes(marker))) {
-                    await github.rest.issues.createComment({ owner, repo, issue_number: c.number, body:
-                      `${marker}\nFactory auto-merge is not merging this PR: ${result.reason}. See HOLD_PATH_PATTERNS in factory-merge-eligibility.mjs and docs/merge-policy.md (.github/, migrations and schema, auth and secrets code, release and image files, lockfiles, env files, CODEOWNERS, fork bookkeeping). A person must merge it.\n\n` +
+                    await github.rest.issues.createComment({ owner, repo, issue_number: c.number, body: (result.sync
+                      ? `${marker}\nFactory auto-merge is not merging this sync PR: ${result.reason}. See HOLD_PATH_PATTERNS in factory-merge-eligibility.mjs and docs/merge-policy.md. A person must merge it.\n\n`
+                      : `${marker}\nFactory auto-merge is not merging this PR: it touches hold-list paths (see HOLD_PATH_PATTERNS in factory-merge-eligibility.mjs and docs/merge-policy.md: .github/, migrations and schema, auth and secrets code, release and image files, lockfiles, env files, CODEOWNERS, fork bookkeeping). A person must merge it.\n\n`) +
                       result.paths.map(p => `- \`${p}\``).join('\n') });
                   }
                   continue;

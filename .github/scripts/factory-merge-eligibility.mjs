@@ -148,9 +148,9 @@ function evaluateSyncPr({ pr, facts, checkRuns }) {
   if (!facts.withinLimits) return { action: "skip", reason: "sync PR: resolution diff is too large for Argus; a person merges" };
   if (!facts.pathsOk) return { action: "skip", reason: "sync PR: resolution path list unavailable (too many paths or unsafe names); a person merges" };
   const held = holdPaths(facts.resolutionPaths);
-  if (held.length > 0) return { action: "hold", reason: "sync PR: our resolution diff touches hold-list paths", paths: held };
+  if (held.length > 0) return { action: "hold", reason: "sync PR: our resolution diff touches hold-list paths", paths: held, sync: true };
   if (SYNC_HOLD_UPSTREAM_GITHUB_CHANGES && facts.upstreamHeldChanged) {
-    return { action: "hold", reason: "sync PR: upstream changes under .github/ (pending owner decision, TECH-9828); a person merges", paths: [] };
+    return { action: "hold", reason: "sync PR: upstream changes under .github/ (pending owner decision, TECH-9828); a person merges", paths: [], sync: true };
   }
   if (!gateChecksGreen(checkRuns, SYNC_REQUIRED_CHECKS)) {
     return { action: "skip", reason: "argus-gate, ci-aggregate and sync-scan not all green from the gate App at head SHA" };
@@ -183,18 +183,20 @@ export function evaluateFactoryPr({ pr, repo, files, checkRuns, disabled, syncEn
     return { action: "skip", reason: "upstream-sync PR: needs a merge commit, a person merges" };
   }
 
-  // Every other factory PR is squashed, so the shape must be KNOWN not to be a sync shape first.
-  const facts = parseSyncFacts(sync, pr.head.sha);
-  if (facts.state === "unknown") return { action: "retry", reason: "commit shape unknown" };
-  if (facts.state === "sync") {
-    if (syncEnabled !== true) return { action: "skip", reason: "sync-shaped head: never squashed; sync auto-merge is off, a person merges" };
-    if (!SYNC_MERGE_BRANCH.test(pr.head.ref)) {
-      return { action: "skip", reason: "sync-shaped head on a branch that is not factory/upstream-sync/<sha>: never squashed; a person decides" };
+  // Switch ON only: every other factory PR is squashed, so its shape must be KNOWN not to be a sync shape first.
+  // Switch OFF: `sync` is not consulted at all and the rules below are exactly those of master before TECH-9833.
+  if (syncEnabled === true) {
+    const facts = parseSyncFacts(sync, pr.head.sha);
+    if (facts.state === "unknown") return { action: "retry", reason: "commit shape unknown" };
+    if (facts.state === "sync") {
+      if (!SYNC_MERGE_BRANCH.test(pr.head.ref)) {
+        return { action: "skip", reason: "sync-shaped head on a branch that is not factory/upstream-sync/<sha>: never squashed; a person decides" };
+      }
+      return evaluateSyncPr({ pr, facts, checkRuns });
     }
-    return evaluateSyncPr({ pr, facts, checkRuns });
-  }
-  if (branchSync) {
-    return { action: "skip", reason: "sync-named branch whose head is not sync-shaped: never merge-committed, never squashed; a person decides" };
+    if (branchSync) {
+      return { action: "skip", reason: "sync-named branch whose head is not sync-shaped: never merge-committed, never squashed; a person decides" };
+    }
   }
 
   const held = holdPaths(files);

@@ -155,19 +155,25 @@ introduced this rule turns nothing on; setting the variable is a separate, delib
 if the head moved). The workflow never squashes or rebases a sync-shaped head and never merge-commits anything else:
 the method comes from the pure decision (`evaluateFactoryPr`), which returns `mergeMethod` `merge` only on the sync path.
 
+**With the switch off, nothing here applies.** The `inspect` job does not run (it is gated on the variable), the commit shape is
+never consulted, and ordinary factory merges follow the rules of the previous section exactly: squash, the same hold list over
+the PR's full file list, no dependency on `inspect`. Only a sync-NAMED branch is skipped, as before. The commit-shape
+protections below (a sync-shaped head on another branch name is never squashed; a sync-named branch that is not sync-shaped is
+never merged) need `inspect`, so they hold only with the switch on.
+
 **What is a sync PR.** The commit shape decides, not the branch name. A new unprivileged `inspect` job (read-only token) fetches
 git objects with the gate's own `sync-fetch.sh` and runs `upstream-sync/cli.mjs gate-merge-facts`, which calls the gate's
 `judgeSync` (so there is one definition). No PR code is checked out or run. Only strictly validated facts reach the merge job
 (`factory-sync-facts.mjs`: the exact head sha, booleans, and path names of plain characters). A missing, malformed or
-other-head result means the shape is unknown and the PR is retried, never merged: if `inspect` fails, nothing merges that run,
-ordinary PRs included. The cases, for a factory-owned, open, non-draft PR:
+other-head result means the shape is unknown and the PR is retried, never merged: with the switch on, if `inspect` fails, nothing
+merges that run, ordinary PRs included. The cases, for a factory-owned, open, non-draft PR:
 
-| Branch | Commit shape | Switch off | Switch on |
+| Branch | Commit shape | Switch off (shape not consulted) | Switch on |
 | --- | --- | --- | --- |
 | sync-named (`factory/sync...`, `factory/upstream-sync...`) | any | skip (as before) | see below |
-| sync-named | not sync-shaped | skip | skip: never merge-committed, never squashed; a person decides |
-| not sync-named | sync-shaped | skip: never squashed | skip: never squashed; a person decides |
-| `factory/upstream-sync/<40 hex>` (the builder's name) | sync-shaped | skip | the rules below |
+| sync-named | not sync-shaped | skip (sync-named) | skip: never merge-committed, never squashed; a person decides |
+| not sync-named | sync-shaped | ordinary rules, squash (not detected) | skip: never squashed; a person decides |
+| `factory/upstream-sync/<40 hex>` (the builder's name) | sync-shaped | skip (sync-named) | the rules below |
 | other | not sync-shaped | ordinary rules, squash | ordinary rules, squash |
 
 The branch must be exactly `factory/upstream-sync/<40 hex>` for a sync merge. That is also what makes the Kubernetes sandbox
