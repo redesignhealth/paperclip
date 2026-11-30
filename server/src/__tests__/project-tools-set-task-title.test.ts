@@ -13,7 +13,7 @@ describe("set_task_title without an idempotency key", () => {
   };
 
   it("advertises idempotencyKey as optional while title and onlyIfProvisional stay required", () => {
-    for (const mode of ["standard", "ask", "planning"]) {
+    for (const mode of ["standard", "ask", "planning", "skill_test"]) {
       const tool = projectToolDefinitions(mode, true).find(t => t.name === "set_task_title")!;
       const schema = tool.inputSchema as { required: string[]; properties: Record<string, unknown> };
       expect([...schema.required].sort()).toEqual(["onlyIfProvisional", "title"]);
@@ -36,6 +36,12 @@ describe("set_task_title without an idempotency key", () => {
     await call({ title: "Fix", onlyIfProvisional: true, idempotencyKey: "my-key" });
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(JSON.parse(init.body as string)).toEqual({ title: "Fix", onlyIfProvisional: true, idempotencyKey: "my-key" });
+  });
+
+  it("rejects a call that omits onlyIfProvisional without calling the API", async () => {
+    const fetchMock = mockFetch();
+    await expect(call({ title: "Fix sign-in redirect" })).rejects.toThrow(/onlyIfProvisional/);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("still rejects a missing title without calling the API", async () => {

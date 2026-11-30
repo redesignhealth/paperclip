@@ -40,6 +40,11 @@ export async function callProjectTool(input: {
     path = `/issues/${input.issueId}/title`;
     // No derived key: without one the route is naturally idempotent (a repeat is changed:false), while a derived
     // receipt key would replay a stale result after a user edit or an A -> B -> A rename within one run.
+    // Execution must match the advertised schema: the schema defaults onlyIfProvisional to false, which would
+    // overwrite a user-chosen title when an agent merely forgot the field.
+    if (typeof args.onlyIfProvisional !== "boolean") {
+      throw badRequest("set_task_title requires onlyIfProvisional: pass true to name a provisional title without overwriting a user's title, or false for an intentional rename");
+    }
     body = setIssueTitleSchema.parse(args);
   } else if (input.name === "list_project_repositories") path = `/companies/${input.companyId}/project-repositories`;
   else if (page) {

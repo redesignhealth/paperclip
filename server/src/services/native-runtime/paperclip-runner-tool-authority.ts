@@ -784,7 +784,7 @@ export class PaperclipRunnerToolAuthority {
       case "create_task": return this.#createTask(input,
         (await captureRunIdentity(this.db, this.binding)).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);
-      case "set_task_title": return this.#setTaskTitle(input);
+      case "set_task_title": return this.#setTaskTitle(input, call.callId);
       case "set_task_monitor": return this.#setTaskMonitor(input);
       case "set_dependencies": return this.#setDependencies(input);
       case "register_deliverable": return this.#registerDeliverable(input);
@@ -1777,8 +1777,13 @@ export class PaperclipRunnerToolAuthority {
     return result;
   }
 
-  async #setTaskTitle(input: Record<string, unknown>): Promise<unknown> {
-    const titleInput = setIssueTitleSchema.parse(input);
+  async #setTaskTitle(input: Record<string, unknown>, callId: string): Promise<unknown> {
+    const parsed = setIssueTitleSchema.parse(input);
+    // The key is optional for agents, but native calls carry a stable call id: derive the key from it so a replayed
+    // call still hits the receipt. Distinct calls have distinct ids, so this cannot replay a stale result.
+    const titleInput = parsed.idempotencyKey || !callId
+      ? parsed
+      : { ...parsed, idempotencyKey: `native-call:${createHash("sha256").update(callId).digest("hex")}` };
     // Use the shared title receipt so native and HTTP retries have the same
     // identity and cannot overwrite a later user edit when switching surfaces.
     const { result, publication } = await this.db.transaction(async (tx) => {

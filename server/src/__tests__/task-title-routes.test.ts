@@ -176,6 +176,26 @@ describe("task titles", () => {
     expect(await f.authority.execute({ tool: "set_task_title", callId: randomUUID(), arguments: args })).toMatchObject({ title: "Fix sign-in redirect", changed: true });
   });
 
+  it("derives a receipt key from the native call id when the agent sends no key", async () => {
+    const f = await server.fixture({ mode: "standard" });
+    await provisional(f);
+    const callId = randomUUID();
+    const call = { tool: "set_task_title", callId, arguments: { title: "Fix sign-in redirect", onlyIfProvisional: false } };
+    const first = await f.authority.execute(call);
+    expect(first).toMatchObject({ title: "Fix sign-in redirect", changed: true });
+    await issueService(server.db).update(f.issueId, { title: "User edit after the call" });
+    // Replaying the same call id returns the receipt and cannot overwrite the later user edit.
+    expect(await f.authority.execute(call)).toEqual(first);
+    expect(await issueService(server.db).getById(f.issueId)).toMatchObject({ title: "User edit after the call" });
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(Object.keys(run.resultJson?.taskTitleReceipts ?? {})).toHaveLength(1);
+    // A different call id is a new call, and an explicit agent key still wins over the derived one.
+    expect(await f.authority.execute({ ...call, callId: randomUUID() })).toMatchObject({ changed: true });
+    await f.authority.execute({ ...call, callId: randomUUID(), arguments: { ...call.arguments, idempotencyKey: "explicit" } });
+    const [after] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(Object.keys(after.resultJson?.taskTitleReceipts ?? {})).toContain("title:explicit");
+  });
+
   it("preserves a user edit and supports intentional renaming through the shared MCP/API path", async () => {
     const f = await server.fixture({ mode: "ask" });
     await provisional(f);
