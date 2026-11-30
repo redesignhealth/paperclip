@@ -281,3 +281,62 @@ test('verify-generated: nothing to do for a head without a merge, a stale genera
     fx.cleanup();
   }
 });
+
+// Clean merges that bring in upstream migrations (merge-clean never calls settleMigrations).
+const cleanChain = async (scenario) => {
+  const { fx } = scenario;
+  let out = '';
+  const stdout = new Writable({ write(c, _e, cb) { out += String(c); cb(); } });
+  await mergeClean(['--no-fetch', '--no-push', '--typecheck-cmd', 'true', '--build-cmd', 'true', '--json'], { cwd: fx.dir, stdout });
+  return { fx, result: JSON.parse(out) };
+};
+const baseMig = { [`${MIG}/0000_init.sql`]: 'x\n', [`${MIG}/meta/_journal.json`]: journal('0000_init'), [`${MIG}/meta/0000_snapshot.json`]: '{"id":"0"}\n' };
+
+test('merge-clean: upstream adds a migration, snapshot and journal entry, no fork migration since base: passes and stays empty', async () => {
+  const { fx, result } = await cleanChain(Fixture.scenario({
+    base: baseMig,
+    fork: [[{ 'f.txt': 'f\n' }, 'fork work']],
+    upstream: [[{ [`${MIG}/0001_up.sql`]: 'y\n', [`${MIG}/meta/_journal.json`]: journal('0000_init', '0001_up'), [`${MIG}/meta/0001_snapshot.json`]: '{"id":"1"}\n' }, 'up (#1)']],
+  }));
+  try {
+    assert.equal(result.kind, 'merged');
+    const r = await verify(fx, fx.git('rev-parse', result.branch));
+    assert.equal(r.state, 'sync');
+    assert.equal(r.mechanical_ok, true, r.mechanical_reason);
+    assert.equal(r.empty, true);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('merge-clean: both sides add a migration, so the journals conflict and the step is not merged cleanly (it routes to start-conflict)', async () => {
+  const { fx, result } = await cleanChain(Fixture.scenario({
+    base: baseMig,
+    fork: [[{ [`${MIG}/0001_fork.sql`]: 'f\n', [`${MIG}/meta/_journal.json`]: journal('0000_init', '0001_fork') }, 'fork migration']],
+    upstream: [[{ [`${MIG}/0001_up.sql`]: 'u\n', [`${MIG}/meta/_journal.json`]: journal('0000_init', '0001_up') }, 'up migration (#1)']],
+  }));
+  try {
+    assert.deepEqual(result.merged, []); // nothing merged: the conflict stops the stretch
+    assert.equal(result.kind, 'conflict');
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('a clean merge whose upstream migration keeps a name the renumbering would change is refused, not loosened', async () => {
+  // Only possible when the fork's own migration has no journal entry, so git sees no conflict at all.
+  const { fx } = Fixture.scenario({
+    base: baseMig,
+    fork: [[{ [`${MIG}/0001_fork.sql`]: 'f\n' }, 'fork migration without a journal entry']],
+    upstream: [[{ [`${MIG}/0001_up.sql`]: 'u\n', [`${MIG}/meta/_journal.json`]: journal('0000_init', '0001_up') }, 'up migration (#1)']],
+  });
+  try {
+    fx.git('checkout', '-q', '-b', 'sync', 'master');
+    fx.git('merge', '--no-ff', '-q', '-m', 'Merge upstream', 'upstream'); // merges clean
+    const r = await verify(fx);
+    assert.equal(r.mechanical_ok, false);
+    assert.equal(r.mechanical_reason, 'MIGRATION_MISMATCH');
+  } finally {
+    fx.cleanup();
+  }
+});

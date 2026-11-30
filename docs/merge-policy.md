@@ -57,6 +57,9 @@ the machine gate is live.
   from P1 and P2. A fix commit touching a lockfile, migration, journal or snapshot fails. Any failure, an unknown
   mechanical rule, or a generated-file line sets `mechanical_ok` false: the empty and supplied-diff paths are then closed
   (`MECHANICAL_NOT_VERIFIED`, pending; an ordinary full-diff `APPROVE` is unaffected). A git error is `unavailable`.
+  A clean merge whose upstream migration would need renumbering (its number is not above the fork's highest) is refused
+  with `MIGRATION_MISMATCH`: `merge-clean` routes real collisions to `start-conflict` because both journals conflict, so it
+  only arises from a hand-built merge, and it needs `start-conflict`'s settlement or a person.
   Generated files: the gate cannot run generators, so it does not accept a generated-file line. The
   `sync-generated` workflow (`verify-generated`) regenerates and fails on any difference for merge-shaped PRs and counts
   toward `ci-aggregate`, but its definition is the PR's own copy, so it is not yet bound to the gate.
