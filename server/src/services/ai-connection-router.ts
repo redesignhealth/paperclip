@@ -18,8 +18,10 @@ const routedRuntimeKeys = new Set(["provider", "acpxAgent", "model", "modelReaso
 export function applyAiConnectionRouterTaskSettings(config: Record<string, unknown>, selection: AiConnectionRouterSelection) {
   return { ...Object.fromEntries(Object.entries(config).filter(([key]) => !routedRuntimeKeys.has(key))), ...selection.runtimeConfig };
 }
+export const AI_CONNECTION_POOL_EXHAUSTED_ERROR_CODE = "ai_connection_pool_exhausted";
+
 export class AiConnectionPoolExhausted extends Error {
-  readonly code = "ai_connection_pool_exhausted";
+  readonly code = AI_CONNECTION_POOL_EXHAUSTED_ERROR_CODE;
   constructor(readonly retryAt: string, readonly poolId: string) { super("All eligible pool accounts are over their usage limit. Waiting for usage to reset."); }
 }
 

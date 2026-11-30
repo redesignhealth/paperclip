@@ -24,6 +24,7 @@ import {
   asc,
   desc,
   eq,
+  gte,
   inArray,
   ne,
   notInArray,
@@ -111,6 +112,8 @@ export interface HeartbeatRetryDependencies {
   ) => Promise<void>;
   getWorktreeExecutionCutoff: () => Promise<Date | null>;
   applyRunDispatchPostCommitEffects: (effects: PostCommitEffect[]) => void;
+  /** Claims and starts the agent's queued runs (execution is detached). */
+  startNextQueuedRunForAgent: (agentId: string) => Promise<unknown>;
 }
 
 export const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS = [
@@ -140,9 +143,33 @@ export const WORKSPACE_BUSY_RETRY_WAKE_REASON = "workspace_busy_retry";
 
 export const WORKSPACE_BUSY_ERROR_CODE = "workspace_busy";
 
-export const WORKSPACE_BUSY_RETRY_BASE_DELAY_MS = 60 * 1000;
+// Fallback timer for a workspace-busy deferral. The primary wake-up is
+// event-driven (see wakeWorkspaceBusyRetries): when any run in the company
+// leaves "running", parked workspace-busy retries are made due immediately.
+// The timer only covers a missed wake (process restart, failed wake query).
+// It starts short and doubles per deferral attempt up to a cap, so a long
+// holder does not turn into a hot cancel-and-reinsert loop. Never go below the
+// base: every deferral cancels a run and inserts a new one.
+export const WORKSPACE_BUSY_RETRY_BASE_DELAY_MS = 5 * 1000;
 
-export const WORKSPACE_BUSY_RETRY_JITTER_MS = 60 * 1000;
+export const WORKSPACE_BUSY_RETRY_MAX_DELAY_MS = 60 * 1000;
+
+export const WORKSPACE_BUSY_RETRY_JITTER_MS = 5 * 1000;
+
+// Timer used by the AI-connection-busy retry, which has no release signal to
+// wake on and keeps the original fixed 60s + up to 60s jitter.
+export const FIXED_BUSY_RETRY_BASE_DELAY_MS = 60 * 1000;
+
+export const FIXED_BUSY_RETRY_JITTER_MS = 60 * 1000;
+
+// Upper bound on workspace groups (one waiter each) woken by a single run release.
+export const WORKSPACE_BUSY_WAKE_BATCH_LIMIT = 25;
+
+// Parked retries read per wake, oldest first, before grouping by workspace.
+export const WORKSPACE_BUSY_WAKE_SCAN_LIMIT = 200;
+
+// Passes (initial plus coalesced reruns) one wake call makes before yielding.
+export const WORKSPACE_BUSY_WAKE_MAX_PASSES = 5;
 
 // Preserve the one-hour shared-workspace holder cutoff independently of the
 // informational output-silence warnings. Warning sooner must not let another
@@ -181,9 +208,11 @@ export interface ExecutionWorkspaceHolder extends SharedWorkspaceHolder {
 
 // Pre-dispatch gate outcome: another running run currently holds the issue's
 // shared project workspace, or the shared execution workspace it reuses. Not a
-// failure — the run is parked as a bounded scheduled retry and re-attempted
-// once the holder finishes, so two agents never mutate the same working tree
-// concurrently.
+// failure — the run is cancelled and parked as a scheduled retry. It is
+// re-attempted early when a run in the company finishes
+// (wakeWorkspaceBusyRetries), or otherwise when the fallback timer is due and
+// the scheduler tick promotes it. The gate re-checks on every dispatch, so two
+// agents never mutate the same working tree concurrently.
 export class WorkspaceBusyDeferral extends Error {
   code = WORKSPACE_BUSY_ERROR_CODE;
   holder: SharedWorkspaceHolder;
@@ -219,13 +248,31 @@ export function isWorkspaceBusyDeferral(
   return error instanceof WorkspaceBusyDeferral;
 }
 
+// Fallback delay for a workspace-busy deferral: 5s, 10s, 20s, 40s, then 60s,
+// plus up to WORKSPACE_BUSY_RETRY_JITTER_MS of jitter. `deferralAttempt` is the
+// number of prior deferrals (0 for the first).
 export function computeWorkspaceBusyRetryDelayMs(
+  deferralAttempt = 0,
+  random: () => number = Math.random,
+) {
+  const attempt = Number.isFinite(deferralAttempt)
+    ? Math.min(Math.max(Math.floor(deferralAttempt), 0), 16)
+    : 16;
+  const baseMs = Math.min(
+    WORKSPACE_BUSY_RETRY_BASE_DELAY_MS * 2 ** attempt,
+    WORKSPACE_BUSY_RETRY_MAX_DELAY_MS,
+  );
+  const jitter = Math.min(Math.max(random(), 0), 1);
+  return baseMs + Math.floor(jitter * WORKSPACE_BUSY_RETRY_JITTER_MS);
+}
+
+export function computeFixedBusyRetryDelayMs(
   random: () => number = Math.random,
 ) {
   const jitter = Math.min(Math.max(random(), 0), 1);
   return (
-    WORKSPACE_BUSY_RETRY_BASE_DELAY_MS +
-    Math.floor(jitter * WORKSPACE_BUSY_RETRY_JITTER_MS)
+    FIXED_BUSY_RETRY_BASE_DELAY_MS +
+    Math.floor(jitter * FIXED_BUSY_RETRY_JITTER_MS)
   );
 }
 
@@ -392,6 +439,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     finalizeAgentStatus,
     getWorktreeExecutionCutoff,
     applyRunDispatchPostCommitEffects,
+    startNextQueuedRunForAgent,
   } = dependencies;
 
   async function scheduleBoundedRetryForRun(
@@ -1463,7 +1511,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         const retry = await scheduleBoundedRetryForRun(cancelledRun, agent, {
           now, retryReason: AI_CONNECTION_BUSY_RETRY_REASON, wakeReason: "ai_connection_busy_retry",
           maxAttempts: (cancelledRun.scheduledRetryAttempt ?? 0) + 1,
-          delayMs: computeWorkspaceBusyRetryDelayMs(),
+          delayMs: computeFixedBusyRetryDelayMs(),
         });
         scheduled = retry.outcome === "scheduled";
         await appendRunEvent(cancelledRun, {
@@ -1486,9 +1534,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   // workspace_busy retry, and leave the agent idle. The issue execution lock
   // transfers to the scheduled retry run inside scheduleBoundedRetryForRun, so
   // the issue keeps an active execution path and recovery leaves it alone.
-  // Deferral has no attempt ceiling — the retry keeps rescheduling while a
-  // live holder exists, and holder staleness (not a counter) is what prevents
-  // waiting on a zombie. If no retry could be scheduled (agent no longer
+  // The retry is woken early when a run in the company finishes
+  // (wakeWorkspaceBusyRetries) and otherwise runs on a short, doubling fallback
+  // timer (computeWorkspaceBusyRetryDelayMs). Deferral has no attempt ceiling —
+  // the retry keeps rescheduling while a live holder exists, and holder
+  // staleness (not a counter) is what prevents waiting on a zombie. If no retry could be scheduled (agent no longer
   // invokable), the lock is released so the issue does not strand on a
   // cancelled run.
   async function finalizeWorkspaceBusyDeferral(
@@ -1555,7 +1605,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           // Always admit the next attempt: workspace-busy deferral is bounded by
           // holder liveness, not by an attempt counter.
           maxAttempts: (cancelledRun.scheduledRetryAttempt ?? 0) + 1,
-          delayMs: computeWorkspaceBusyRetryDelayMs(),
+          delayMs: computeWorkspaceBusyRetryDelayMs(deferral.deferralAttempt),
         },
       ).catch((scheduleErr) => {
         logger.error(
@@ -1574,7 +1624,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         level: "info",
         message:
           scheduleOutcome === "scheduled"
-            ? `Deferred: ${deferral.message}. Retry ${deferral.deferralAttempt + 1} scheduled; the run waits for the workspace to free.`
+            ? `Deferred: ${deferral.message}. Retry ${deferral.deferralAttempt + 1} scheduled; it is re-attempted when a run in this company finishes, or when its fallback timer is due.`
             : `Deferred: ${deferral.message}. No retry could be scheduled; releasing the issue for other runs.`,
         payload: {
           projectWorkspaceId: deferral.projectWorkspaceId,
@@ -1647,6 +1697,160 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     });
     applyRunDispatchPostCommitEffects(result.postCommitEffects);
     return { promoted: result.promoted, runIds: result.runIds };
+  }
+
+  // Make parked workspace-busy retries in the company due now and promote them,
+  // instead of waiting out their fallback timer. Called when a run leaves
+  // "running" (a possible workspace holder).
+  //
+  // Waiters that could conflict are woken one at a time. The dispatch gate
+  // defers to ANY other running run on the same workspace with no tie-break,
+  // so waking two conflicting waiters together could make each see the other
+  // as the holder and defer both again. The gate checks a reused execution
+  // workspace first and then the project workspace, so two waiters conflict if
+  // their issues share EITHER id. Waiters are walked oldest first and one is
+  // kept only if neither of its workspace ids is already claimed by a kept
+  // waiter; waiters with no workspace ids are independent. The woken waiter
+  // wakes the next one when it finishes. The batch limit caps these groups.
+  //
+  // The queries use only plain columns (company_id, status,
+  // scheduled_retry_reason, id, and the issue's workspace ids) so they stay
+  // valid under forced row-level security, and every statement is scoped by
+  // company_id. The gate re-checks on dispatch, so an early wake that still
+  // finds a holder just defers again with a larger fallback delay. Single
+  // flight per company, so a burst of finishes costs one query set.
+  const workspaceBusyWakeState = new Map<string, { rerun: boolean }>();
+
+  async function wakeWorkspaceBusyRetriesOnce(companyId: string) {
+    const now = new Date();
+    const cutoff = await getWorktreeExecutionCutoff();
+    const parked = await db
+      .select({
+        id: heartbeatRuns.id,
+        projectWorkspaceId: issues.projectWorkspaceId,
+        executionWorkspaceId: issues.executionWorkspaceId,
+      })
+      .from(heartbeatRuns)
+      .leftJoin(
+        issues,
+        and(
+          eq(issues.companyId, heartbeatRuns.companyId),
+          eq(issues.id, heartbeatRuns.issueId),
+        ),
+      )
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.status, "scheduled_retry"),
+          eq(heartbeatRuns.scheduledRetryReason, WORKSPACE_BUSY_RETRY_REASON),
+          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+        ),
+      )
+      .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+      .limit(WORKSPACE_BUSY_WAKE_SCAN_LIMIT);
+    const claimedWorkspaceIds = new Set<string>();
+    const candidateIds: string[] = [];
+    for (const row of parked) {
+      if (candidateIds.length >= WORKSPACE_BUSY_WAKE_BATCH_LIMIT) break;
+      const keys = [row.executionWorkspaceId, row.projectWorkspaceId].filter(
+        (key): key is string => Boolean(key),
+      );
+      if (keys.some((key) => claimedWorkspaceIds.has(key))) continue;
+      for (const key of keys) claimedWorkspaceIds.add(key);
+      candidateIds.push(row.id);
+    }
+    if (candidateIds.length === 0) return { woken: 0, promoted: 0 };
+
+    // Kept in a transaction: the process-recovery tests intercept the first
+    // top-level db.update to inject a failure into the cancel path, and this
+    // fire-and-forget wake must not consume it.
+    const updated = await db.transaction((tx) => tx
+      .update(heartbeatRuns)
+      .set({
+        scheduledRetryAt: sql`least(${heartbeatRuns.scheduledRetryAt}, ${now.toISOString()}::timestamptz)`,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.status, "scheduled_retry"),
+          eq(heartbeatRuns.scheduledRetryReason, WORKSPACE_BUSY_RETRY_REASON),
+          inArray(heartbeatRuns.id, candidateIds),
+        ),
+      )
+      .returning({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }));
+    // Promote oldest first, in the order the candidates were chosen.
+    const order = new Map(candidateIds.map((id, index) => [id, index]));
+    const woken = [...updated].sort((left, right) => order.get(left.id)! - order.get(right.id)!);
+
+    let promoted = 0;
+    // Promotion only moves a run to "queued"; the scheduler tick would start it
+    // (up to HEARTBEAT_SCHEDULER_INTERVAL_MS later). Start it now.
+    const promotedAgentIds = new Set<string>();
+    for (const { id, agentId } of woken) {
+      try {
+        const result = await runDispatch.promoteScheduledRetry({
+          runId: id,
+          companyId,
+          now,
+        });
+        if (result.outcome !== "promoted") continue;
+        promoted += 1;
+        promotedAgentIds.add(agentId);
+        applyRunDispatchPostCommitEffects(result.postCommitEffects);
+      } catch (err) {
+        logger.warn(
+          { err, runId: id, companyId },
+          "failed to promote workspace-busy retry after run release; fallback timer will retry",
+        );
+      }
+    }
+    for (const agentId of promotedAgentIds) {
+      try {
+        await startNextQueuedRunForAgent(agentId);
+      } catch (err) {
+        logger.warn(
+          { err, agentId, companyId },
+          "failed to start promoted workspace-busy retry; the scheduler tick will start it",
+        );
+      }
+    }
+    return { woken: woken.length, promoted };
+  }
+
+  // Best-effort: never throws, so a failure cannot affect finalization of the
+  // run that triggered it. Calls that arrive while a wake is in flight are
+  // coalesced into one trailing rerun (looped up to
+  // WORKSPACE_BUSY_WAKE_MAX_PASSES; a rerun still pending after that is
+  // covered by the fallback timer).
+  async function wakeWorkspaceBusyRetries(companyId: string) {
+    const inFlight = workspaceBusyWakeState.get(companyId);
+    if (inFlight) {
+      inFlight.rerun = true;
+      return;
+    }
+    const state = { rerun: false };
+    workspaceBusyWakeState.set(companyId, state);
+    try {
+      for (let pass = 0; pass < WORKSPACE_BUSY_WAKE_MAX_PASSES; pass += 1) {
+        state.rerun = false;
+        const result = await wakeWorkspaceBusyRetriesOnce(companyId);
+        if (result.woken > 0) {
+          logger.info(
+            { companyId, ...result },
+            "woke workspace-busy retries after a run released",
+          );
+        }
+        if (!state.rerun) break;
+      }
+    } catch (err) {
+      logger.warn(
+        { err, companyId },
+        "failed to wake workspace-busy retries after run release; fallback timer will retry",
+      );
+    } finally {
+      workspaceBusyWakeState.delete(companyId);
+    }
   }
 
   async function getIssueRetryRun(
@@ -1896,6 +2100,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     findExecutionWorkspaceHolder,
     finalizeAiConnectionBusyDeferral,
     finalizeWorkspaceBusyDeferral,
+    wakeWorkspaceBusyRetries,
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
 

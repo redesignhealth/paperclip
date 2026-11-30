@@ -21,6 +21,7 @@ import {
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   WORKSPACE_BUSY_RETRY_BASE_DELAY_MS,
   WORKSPACE_BUSY_RETRY_JITTER_MS,
+  WORKSPACE_BUSY_RETRY_MAX_DELAY_MS,
   WORKSPACE_BUSY_RETRY_REASON,
   WORKSPACE_BUSY_RETRY_WAKE_REASON,
   computeWorkspaceBusyRetryDelayMs,
@@ -55,21 +56,31 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 describe("computeWorkspaceBusyRetryDelayMs", () => {
-  it("stays within the base-delay-to-base-plus-jitter window", () => {
-    expect(computeWorkspaceBusyRetryDelayMs(() => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
-    expect(computeWorkspaceBusyRetryDelayMs(() => 0.5)).toBe(
-      WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS / 2,
-    );
-    expect(computeWorkspaceBusyRetryDelayMs(() => 1)).toBe(
-      WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
-    );
+  it("starts short and doubles per deferral attempt up to the cap", () => {
+    const delays = [0, 1, 2, 3, 4, 5, 20].map((attempt) => computeWorkspaceBusyRetryDelayMs(attempt, () => 0));
+    expect(delays).toEqual([5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]);
+    expect(delays[0]).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
+    expect(delays[delays.length - 1]).toBe(WORKSPACE_BUSY_RETRY_MAX_DELAY_MS);
   });
 
-  it("clamps out-of-range random sources instead of leaving the window", () => {
-    expect(computeWorkspaceBusyRetryDelayMs(() => -5)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
-    expect(computeWorkspaceBusyRetryDelayMs(() => 7)).toBe(
+  it("adds up to the jitter window and never drops below the base delay", () => {
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 0.5)).toBe(
+      WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS / 2,
+    );
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 1)).toBe(
       WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
     );
+    expect(computeWorkspaceBusyRetryDelayMs(3, () => 1)).toBe(40_000 + WORKSPACE_BUSY_RETRY_JITTER_MS);
+  });
+
+  it("clamps out-of-range random sources and attempts instead of leaving the window", () => {
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => -5)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 7)).toBe(
+      WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
+    );
+    expect(computeWorkspaceBusyRetryDelayMs(-3, () => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(Number.POSITIVE_INFINITY, () => 0)).toBe(WORKSPACE_BUSY_RETRY_MAX_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(undefined, () => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
   });
 });
 
@@ -193,6 +204,18 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       const run = await heartbeat.getRun(runId);
       if (run && !["queued", "running"].includes(run.status)) return run;
       await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return await heartbeat.getRun(runId);
+  }
+
+  async function waitForRunStatus(runId: string, status: string, timeoutMs: number) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const run = await heartbeat.getRun(runId);
+      if (run?.status === status) return run;
+      // Stop early on a different terminal outcome instead of polling to the deadline.
+      if (run && ["failed", "cancelled", "timed_out", "succeeded"].includes(run.status)) return run;
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
     return await heartbeat.getRun(runId);
   }
@@ -1002,6 +1025,93 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     const finishedRetry = await waitForRunToLeaveActiveStates(retryRun!.id);
     expect(finishedRetry?.status).toBe("succeeded");
     expect(executedRunIds).toContain(retryRun!.id);
+  });
+
+  it("wakes a parked workspace-busy retry as soon as the holder run leaves running", async () => {
+    const fixture = await seedWorkspaceFixture();
+
+    const run = await heartbeat.invoke(
+      fixture.agentId,
+      "assignment",
+      { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+      "system",
+    );
+    expect(run).not.toBeNull();
+    expect((await waitForRunToLeaveActiveStates(run!.id))?.status).toBe("cancelled");
+    const parked = await waitForRetryRun(run!.id);
+    expect(parked?.status).toBe("scheduled_retry");
+    // The fallback timer alone would keep this run parked for at least the base delay.
+    expect(new Date(parked!.scheduledRetryAt!).getTime() - Date.now()).toBeGreaterThan(1_000);
+
+    // The holder finishes through the normal status path; no scheduler tick runs.
+    await heartbeat.cancelRun(fixture.holderRunId, "test holder finished");
+
+    const finished = await waitForRunStatus(parked!.id, "succeeded", 5_000);
+    expect(finished?.status).toBe("succeeded");
+    expect(executedRunIds).toContain(parked!.id);
+  });
+
+  it("wakes only one waiter per workspace and chains the next waiter when it finishes, with no ping-pong", async () => {
+    const fixture = await seedWorkspaceFixture();
+    const secondIssueId = randomUUID();
+    const [holderIssue] = await db.select().from(issues).where(eq(issues.id, fixture.holderIssueId));
+    await db.insert(issues).values({
+      id: secondIssueId,
+      companyId: fixture.companyId,
+      title: "Second deferred issue",
+      status: "in_progress",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: fixture.nonAssigneeAgentId,
+      projectId: fixture.projectId,
+      projectWorkspaceId: fixture.projectWorkspaceId,
+      issueNumber: 3,
+      identifier: `${(holderIssue.identifier ?? "T-1").slice(0, (holderIssue.identifier ?? "T-1").lastIndexOf("-"))}-3`,
+      executionWorkspaceSettings: { sharedWorkspaceConcurrency: "serialize" },
+    });
+
+    const firstRun = await heartbeat.invoke(
+      fixture.agentId,
+      "assignment",
+      { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+      "system",
+    );
+    expect((await waitForRunToLeaveActiveStates(firstRun!.id))?.status).toBe("cancelled");
+    const firstParked = await waitForRetryRun(firstRun!.id);
+    const secondRun = await heartbeat.invoke(
+      fixture.nonAssigneeAgentId,
+      "assignment",
+      { issueId: secondIssueId, wakeReason: "issue_assigned" },
+      "system",
+    );
+    expect((await waitForRunToLeaveActiveStates(secondRun!.id))?.status).toBe("cancelled");
+    const secondParked = await waitForRetryRun(secondRun!.id);
+    expect(firstParked?.status).toBe("scheduled_retry");
+    expect(secondParked?.status).toBe("scheduled_retry");
+
+    await heartbeat.cancelRun(fixture.holderRunId, "test holder finished");
+
+    // Both waiters finish well inside the fallback timer: the first is woken by
+    // the holder's release, the second by the first waiter's release.
+    const [firstDone, secondDone] = await Promise.all([
+      waitForRunStatus(firstParked!.id, "succeeded", 8_000),
+      waitForRunStatus(secondParked!.id, "succeeded", 8_000),
+    ]);
+    expect(firstDone?.status).toBe("succeeded");
+    expect(secondDone?.status).toBe("succeeded");
+    expect(executedRunIds).toEqual(expect.arrayContaining([firstParked!.id, secondParked!.id]));
+
+    // No ping-pong: neither woken waiter was deferred a second time, so no run
+    // in the company reached a second workspace-busy attempt. (An agent's
+    // follow-up run for its still-open issue may legitimately defer once more
+    // behind the other waiter; that run is a new run at attempt 0 or 1.)
+    const attempts = await db
+      .select({ attempt: heartbeatRuns.scheduledRetryAttempt })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.companyId, fixture.companyId));
+    expect(Math.max(...attempts.map((row) => row.attempt))).toBeLessThanOrEqual(1);
+    expect((await heartbeat.getRun(firstParked!.id))?.scheduledRetryAttempt).toBe(1);
+    expect((await heartbeat.getRun(secondParked!.id))?.scheduledRetryAttempt).toBe(1);
   });
 
   it("still cancels an assignee retry at promotion when the issue is reassigned", async () => {
