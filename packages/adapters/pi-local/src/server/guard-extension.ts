@@ -328,12 +328,24 @@ function checkApiComment(words, from, state) {
   return null;
 }
 
+// Exactly "merge <number> --auto --squash" (flags in either order) or "merge <number> --disable-auto". Arming GitHub's
+// auto-merge is not a merge: GitHub merges later, only when the ruleset passes. No other flag is accepted, so --admin,
+// --repo, a branch or URL target and a plain merge all stay denied.
+function isPrAutoMergeToggle(rest) {
+  if (rest.length < 3 || rest[0] !== "merge" || !/^[0-9]+$/.test(rest[1])) return false;
+  const flags = rest.slice(2).slice().sort().join(" ");
+  return flags === "--auto --squash" || flags === "--disable-auto";
+}
+
 function checkGh(words, state) {
   const group = words.slice(1).find((w) => !w.startsWith("-"));
   const idx = group ? words.indexOf(group) : -1;
   if (!group) return null;
   const action = words.slice(idx + 1).find((w) => !w.startsWith("-"));
-  if (group === "pr" && action === "merge") return deny("merging a pull request");
+  if (group === "pr" && action === "merge") {
+    if (POLICY.allowPrAutoMerge && isPrAutoMergeToggle(words.slice(idx + 1))) return null;
+    return deny("merging a pull request");
+  }
   if ((group === "pr" && (action === "comment" || action === "review")) || (group === "issue" && action === "comment")) {
     const dismissed = checkCommentBody(words, idx + 1, state);
     if (dismissed) return dismissed;

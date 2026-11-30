@@ -60,6 +60,9 @@ describe("guard: pre-approved builder flow", () => {
     "git push origin HEAD", // paperclip:allow-git-push: guard test fixture, never executed
     "gh pr create --title t --body b",
     "gh pr view 12 --json state",
+    "gh pr merge 12 --auto --squash",
+    "gh pr merge 12 --squash --auto",
+    "gh pr merge 12 --disable-auto",
     "gh api repos/o/r/pulls/12/comments",
     "terraform plan -out=plan.tfplan",
     "curl -s -H \"Authorization: Bearer $PAPERCLIP_API_KEY\" \"$PAPERCLIP_API_URL/api/issues/1\"",
@@ -126,6 +129,18 @@ describe("guard: deny list", () => {
     ["tofu apply", "terraform apply"],
     ["terraform state rm x", "shared state"],
     ["gh pr merge 12 --squash", "merging a pull request"],
+    ["gh pr merge 12", "merging a pull request"],
+    ["gh pr merge --auto --squash", "merging a pull request"],
+    ["gh pr merge 12 --auto", "merging a pull request"],
+    ["gh pr merge 12 --auto --merge", "merging a pull request"],
+    ["gh pr merge 12 --auto --squash --admin", "merging a pull request"],
+    ["gh pr merge 12 --admin --squash", "merging a pull request"],
+    ["gh pr merge 12 --auto --squash --repo o/r", "merging a pull request"],
+    ["gh pr merge 12 --auto --squash -R o/r", "merging a pull request"],
+    ["gh pr merge feature/x --auto --squash", "merging a pull request"],
+    ["gh pr merge https://github.com/o/r/pull/12 --auto --squash", "merging a pull request"],
+    ["gh pr merge 12 --disable-auto --squash", "merging a pull request"],
+    ["gh pr merge 12 13 --auto --squash", "merging a pull request"],
     ["gh api -X PUT repos/o/r/pulls/12/merge", "merging a pull request"],
     ["curl -X PUT -H x https://api.github.com/repos/o/r/pulls/12/merge", "merging a pull request"],
     ["gh auth token", "credentials"],
@@ -210,6 +225,8 @@ describe("guard: everything else fails fast", () => {
     expect(bash("bun install", infra)?.kind).toBe("unlisted");
     expect(bash("bunx biome check .", infra)?.kind).toBe("unlisted");
     expect(bash("gh pr merge 1", infra)?.kind).toBe("deny");
+    expect(bash("gh pr merge 1 --auto --squash", infra)?.kind).toBe("deny");
+    expect(bash("gh pr merge 1 --disable-auto", infra)?.kind).toBe("deny");
     expect(resolvePiGuardPolicy("anything-else").profile).toBe("infrastructure");
     expect(resolvePiGuardPolicy("").profile).toBe("builder");
     expect(BUILDER_GUARD_POLICY.allowedTerraform).not.toContain("apply");
