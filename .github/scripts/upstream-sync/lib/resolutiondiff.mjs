@@ -73,6 +73,17 @@ export function countChangedLines(diffText) {
   return count;
 }
 
+/**
+ * The exact document of a chain made only of merge commits that contribute nothing (clean merges, no fix commits).
+ * `merges` is oldest first: [{ sha, upstream }]. The merge gate treats a resolution diff as empty only when the
+ * recomputed document is byte-equal to this, so "empty" is a byte comparison, never a count or a pattern.
+ */
+export function emptyDocument(base, head, merges) {
+  const out = [`format: ${FORMAT}`, `base: ${base}`, `head: ${head}`];
+  for (const m of merges) out.push(`== commit ${m.sha} merge upstream ${m.upstream} ==`);
+  return `${out.join("\n")}\n`;
+}
+
 /** Build the document for `head` against `base`. Returns { document, digest, files, changed_lines, chars, ... }. */
 export function buildResolutionDiff(cwd, { head, base }) {
   const chain = gitOut(cwd, ["rev-list", "--first-parent", "--reverse", `${base}..${head}`]).split("\n").filter(Boolean);

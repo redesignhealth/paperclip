@@ -139,6 +139,83 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(seen["headers"]["X-API-Key"], "key-value")
 
 
+DIG = "sha256:" + "d" * 64
+
+
+def srnd(digest=DIG, verdict="APPROVE-DIFF", kind="supplied_diff", **kw):
+    r = rnd(verdict=verdict, **kw)
+    r.update(review_kind=kind, diff_digest=digest, id="0b7d2a5e-1111-4222-8333-444455556666")
+    return r
+
+
+def sev(rounds, digest=DIG, sha=SHA):
+    return av.evaluate_supplied({"rounds": rounds}, sha, PR, digest)
+
+
+class SuppliedDiffTests(unittest.TestCase):
+    def test_matching_digest_passes_and_carries_the_disclosure_facts(self):
+        r = sev([srnd()])
+        self.assertTrue(r.passed)
+        self.assertEqual(r.code, "SUPPLIED_DIFF_APPROVE")
+        self.assertEqual(r.supplied_diff.digest, DIG)
+        self.assertEqual(r.supplied_diff.review_id, "0b7d2a5e-1111-4222-8333-444455556666")
+        self.assertEqual(r.supplied_diff.requested_by, "unavailable")
+
+    def test_any_other_digest_fails(self):
+        r = sev([srnd(digest="sha256:" + "e" * 64)])
+        self.assertEqual((r.state, r.code), ("blocking", "DIFF_DIGEST_MISMATCH"))
+        self.assertIsNone(r.supplied_diff)
+
+    def test_null_or_malformed_digest_fails_closed(self):
+        for bad in (None, "", "sha256:abc", DIG.upper(), DIG + "0", 5, "md5:" + "d" * 32):
+            with self.subTest(bad=bad):
+                r = sev([srnd(digest=bad)])
+                self.assertEqual((r.state, r.code), ("error", "DIFF_DIGEST_INVALID"))
+
+    def test_malformed_expected_digest_fails_closed(self):
+        for bad in (None, "", "sha256:zz", DIG[:-1]):
+            self.assertEqual(sev([srnd()], digest=bad).code, "EXPECTED_DIGEST_INVALID")
+
+    def test_wrong_kind_or_verdict_fails_closed(self):
+        self.assertEqual(sev([srnd(kind="pr")]).code, "INVALID_VERDICT")
+        self.assertEqual(sev([srnd(kind=None)]).code, "INVALID_VERDICT")
+        self.assertEqual(sev([srnd(verdict="APPROVE")]).code, "INVALID_VERDICT")
+        self.assertEqual(sev([srnd(verdict="APPROVE-EXP")]).code, "INVALID_VERDICT")
+
+    def test_newest_round_wins_and_every_tie_must_match(self):
+        old, new = "2026-10-12T10:00:00Z", "2026-10-12T11:00:00Z"
+        self.assertEqual(sev([srnd(ts=old), srnd(verdict="BLOCKING-DIFF", ts=new)]).state, "blocking")
+        self.assertEqual(sev([srnd(digest="sha256:" + "e" * 64, ts=old), srnd(ts=new)]).state, "approve")
+        self.assertEqual(sev([srnd(ts=old), srnd(digest="sha256:" + "e" * 64, ts=new)]).code, "DIFF_DIGEST_MISMATCH")
+        self.assertEqual(sev([srnd(ts=new), srnd(digest="sha256:" + "e" * 64, ts=new)]).state, "blocking")
+
+    def test_non_terminal_stale_missing_and_other_sha(self):
+        self.assertEqual(sev([srnd(stage="running")]).code, "NON_TERMINAL_ROUND")
+        self.assertEqual(sev([srnd(sha=SHA2)]).code, "STALE_REVIEW")
+        self.assertEqual(sev([]).code, "MISSING_REVIEW")
+        self.assertEqual(sev([], sha="short").code, "INVALID_SHA")
+        self.assertEqual(sev([srnd(pr=8)]).code, "ROUND_IDENTITY_MISMATCH")
+
+    def test_ordinary_evaluate_still_rejects_approve_diff(self):
+        r = ev([srnd()])
+        self.assertEqual((r.state, r.code), ("error", "INVALID_VERDICT"))
+        self.assertFalse(r.passed)
+        self.assertIsNone(r.supplied_diff)
+
+    def test_check_supplied_requests_only_supplied_diff_rounds_and_fails_closed_on_api_errors(self):
+        seen = {}
+
+        def fake(base, path, **kw):
+            seen["path"] = path
+            return {"rounds": [srnd()]}
+
+        with mock.patch.object(gate_lib, "request_json", fake):
+            self.assertTrue(av.check_supplied(PR, SHA, "k" * 12, DIG).passed)
+        self.assertEqual(seen["path"], f"/api/v1/code-review/storage/reviews/{gate_lib.OWNER}/{gate_lib.REPO_NAME}/7?review_kind=supplied_diff")
+        with mock.patch.object(av, "fetch_reviews", side_effect=GateError("HTTP_500")):
+            self.assertEqual(av.check_supplied(PR, SHA, "k", DIG).code, "ARGUS_API_HTTP_500")
+
+
 class KeyTests(unittest.TestCase):
     def _run(self, stdout="", exc=None):
         def fake(cmd, **kw):

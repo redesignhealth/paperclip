@@ -30,6 +30,30 @@ wrong-App, outage, revocation, and fork-SHA cases. Keep the current human requir
 while those checks are being validated. A temporary human-approved bootstrap is not evidence that
 the machine gate is live.
 
+## Upstream-sync pull requests (TECH-9828)
+
+`argus-gate` also passes a sync PR when Argus approved only the resolution diff (verdict `APPROVE-DIFF`,
+`review_kind` `supplied_diff`). The gate must prove that the reviewed document is exactly the one the head implies:
+
+- **Shape.** The `verify-sync` job (unprivileged: `contents: read`, no AWS, no App token) fetches git objects only
+  (fork master, the head via `refs/pull/N/head`, upstream `master` from its fixed URL). The head is a sync PR only when
+  its first-parent chain down to fork master is fix commits and merge commits, the oldest commit is a merge (so its first
+  parent is on fork master), no commit is an octopus, and the second parent of every merge is on upstream master.
+  A chain of several merges is accepted (`merge-clean` builds one merge per upstream commit). The branch name and
+  anything else the PR supplies are never consulted.
+- **Recompute.** The same `resolution-diff` library the builder uses runs from the trusted default-branch checkout over
+  the scratch repo, with git pinned (no system or global config, no hooks, gitattributes taken from fork master). Only
+  `state`, head sha, `sha256:` digest and an `empty` flag, strictly validated and bound to the classified head, reach
+  the privileged gate.
+- **Match.** Ordinary Argus rounds for the exact head decide alone when any exist. Otherwise the newest supplied-diff
+  round for the exact head must be a completed `APPROVE-DIFF` whose `diff_digest` equals the recomputed digest; the PR
+  then gets the supplied-diff disclosure comment. A null, malformed or different digest, a failed fetch or any tool
+  error is non-success. An `APPROVE-DIFF` never counts for a PR that is not sync-shaped.
+- **Empty.** A merge-only head whose recomputed document is byte-equal to the empty document (clean merges, no fix
+  commits, no mechanical lines) passes `argus-gate` with no Argus call. `ci-aggregate` still applies.
+
+What this does not cover: clean upstream code is unreviewed by design, including clean upstream changes under `.github/`.
+
 ## Factory auto-merge exception (TECH-11016)
 
 The code factory's own pull requests merge without a person. This is the one narrow exception to

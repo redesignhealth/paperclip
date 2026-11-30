@@ -9,6 +9,7 @@ import argus_verdict as av
 import ci_aggregate as ci
 import gate_lib
 import gate_run as gr
+import sync_gate as sg
 from gate_lib import GateError
 from fakes import SHA, SHA2, FakeGitHub, pr
 
@@ -27,8 +28,12 @@ def seq(*values):
 
 
 class Harness:
-    def __init__(self, heads=(SHA,), reviews=(), comments=(), argus=(OK_A,), cis=(OK_C,), key="k" * 12, extra_read=None, prs_list=None, **pr_kw):
+    def __init__(self, heads=(SHA,), reviews=(), comments=(), argus=(OK_A,), cis=(OK_C,), key="k" * 12, extra_read=None, prs_list=None,
+                 sync=sg.UNAVAILABLE, supplied=None, **pr_kw):
         self.log = []
+        self.sync = sync
+        self.supplied_calls = []
+        self.supplied = supplied
         prs = list(prs_list) if prs_list is not None else [pr(7, sha=h, **pr_kw) for h in heads]
         responses = {PR_PATH: seq(*prs)}
         responses.update(extra_read or {})
@@ -58,9 +63,17 @@ class Harness:
 
         self.fetch_key, self.argus_check, self.ci_check = fetch_key, argus_check, ci_check
 
+        def supplied_check(n, sha, k, digest):
+            self.supplied_calls.append((sha, digest))
+            if self.supplied is None:
+                raise AssertionError("the supplied-diff path must not be consulted here")
+            return self.supplied
+
+        self.supplied_check = supplied_check
+
     def run(self, expected=SHA):
         return gr.run(7, expected, REQ, read=self.read, app=self.app, fetch_key=self.fetch_key,
-                      argus_check=self.argus_check, ci_check=self.ci_check)
+                      argus_check=self.argus_check, ci_check=self.ci_check, sync=self.sync, supplied_check=self.supplied_check)
 
     def posts(self, suffix):
         return [w for w in self.app.writes if w[0] == "POST" and w[1].endswith(suffix)]
@@ -490,6 +503,103 @@ class SuppliedDiffCommentTests(unittest.TestCase):
         h = Harness(argus=(pending,))
         h.run()
         self.assertEqual(self.comments(h), [])
+
+
+SDIG = "sha256:" + "d" * 64
+SYNC = sg.SyncShape("sync", head=SHA, digest=SDIG, empty=False)
+SYNC_EMPTY = sg.SyncShape("sync", head=SHA, digest=SDIG, empty=True)
+NOT_SYNC = sg.SyncShape("not-sync", head=SHA, reason="NO_MERGE")
+NO_ROUND = av.ArgusResult("pending", "MISSING_REVIEW", "none")
+SUP_OK = av.ArgusResult("approve", "SUPPLIED_DIFF_APPROVE", "ok", supplied_diff=av.SuppliedDiff(SDIG, "round-1", "unavailable"))
+
+
+class SyncGateTests(unittest.TestCase):
+    def test_sync_pr_with_a_matching_supplied_approval_passes_and_discloses(self):
+        h = Harness(argus=(NO_ROUND,), sync=SYNC, supplied=SUP_OK)
+        self.assertEqual(h.run(), 0)
+        self.assertEqual(h.app.conclusions()["argus-gate"], ("completed", "success"))
+        self.assertEqual(h.supplied_calls[0], (SHA, SDIG))
+        posted = h.posts("/issues/7/comments")
+        self.assertEqual(len(posted), 1)
+        self.assertIn(SDIG, posted[0][2]["body"])
+        self.assertIn(gr.supplied_diff_marker(SHA), posted[0][2]["body"])
+
+    def test_a_non_matching_or_malformed_supplied_result_never_passes(self):
+        for res in (av.ArgusResult("blocking", "DIFF_DIGEST_MISMATCH", "x"), av.ArgusResult("error", "DIFF_DIGEST_INVALID", "x"),
+                    av.ArgusResult("pending", "MISSING_REVIEW", "x"), av.ArgusResult("error", "ARGUS_API_HTTP_500", "x")):
+            with self.subTest(code=res.code):
+                h = Harness(argus=(NO_ROUND,), sync=SYNC, supplied=res)
+                h.run()
+                self.assertNotIn(("completed", "success"), h.app.conclusions().values())
+                self.assertEqual(h.posts("/issues/7/comments"), [])
+                self.assertEqual(h.posts("/reviews"), [])
+
+    def test_supplied_approval_is_never_consulted_without_a_sync_shape(self):
+        for sync in (NOT_SYNC, sg.UNAVAILABLE):
+            with self.subTest(state=sync.state):
+                h = Harness(argus=(NO_ROUND,), sync=sync, supplied=SUP_OK)
+                h.run()
+                self.assertEqual(h.supplied_calls, [])
+                self.assertNotIn(("completed", "success"), h.app.conclusions().values())
+
+    def test_sync_shape_bound_to_another_head_is_ignored(self):
+        other = sg.SyncShape("sync", head=SHA2, digest=SDIG, empty=True)
+        h = Harness(argus=(NO_ROUND,), sync=other, supplied=SUP_OK)
+        h.run()
+        self.assertEqual(h.supplied_calls, [])
+        self.assertTrue([e for e in h.log if e[0] == "key"])  # not treated as empty: the key was read and Argus asked
+        self.assertNotIn(("completed", "success"), h.app.conclusions().values())
+
+    def test_any_ordinary_round_for_the_head_decides_alone(self):
+        for res in (av.ArgusResult("blocking", "VERDICT_BLOCKING", "x"), av.ArgusResult("pending", "NON_TERMINAL_ROUND", "x"),
+                    av.ArgusResult("error", "INVALID_VERDICT", "x"), av.ArgusResult("error", "MALFORMED_ROUND", "x")):
+            with self.subTest(code=res.code):
+                h = Harness(argus=(res,), sync=SYNC, supplied=SUP_OK)
+                h.run()
+                self.assertEqual(h.supplied_calls, [])
+                self.assertNotIn(("completed", "success"), h.app.conclusions().values())
+
+    def test_plain_approve_on_a_sync_shaped_pr_passes_as_before_without_a_disclosure(self):
+        for sync in (SYNC, NOT_SYNC, sg.UNAVAILABLE):
+            with self.subTest(state=sync.state):
+                h = Harness(sync=sync)
+                self.assertEqual(h.run(), 0)
+                self.assertEqual(h.app.conclusions()["argus-gate"], ("completed", "success"))
+                self.assertEqual(h.supplied_calls, [])
+                self.assertEqual(h.posts("/issues/7/comments"), [])
+
+    def test_clean_merge_passes_with_no_argus_call_and_no_key(self):
+        h = Harness(sync=SYNC_EMPTY, argus=(AssertionError("no Argus call"),), key=AssertionError("no key"))
+        self.assertEqual(h.run(), 0)
+        self.assertEqual(h.app.conclusions(), {"argus-gate": ("completed", "success"), "ci-aggregate": ("completed", "success")})
+        self.assertFalse([e for e in h.log if e[0] in ("argus", "key")])
+        self.assertEqual(h.supplied_calls, [])
+        self.assertEqual(h.posts("/issues/7/comments"), [])
+
+    def test_clean_merge_still_needs_green_ci(self):
+        h = Harness(sync=SYNC_EMPTY, cis=(ci.CiResult("FAILURE", "X", "no"),))
+        h.run()
+        self.assertNotIn(("completed", "success"), h.app.conclusions().values())
+
+    def test_a_clean_merge_result_never_concludes_success_for_a_head_that_moved(self):
+        h = Harness(heads=(SHA, SHA, SHA2), sync=SYNC_EMPTY)
+        self.assertEqual(h.run(), 0)
+        for _, _, body in h.app.writes:
+            if isinstance(body, dict) and body.get("conclusion"):
+                self.assertEqual(body["conclusion"], "cancelled")
+
+
+class MainSyncTests(unittest.TestCase):
+    def test_main_parses_the_job_output_and_binds_it_to_the_expected_head(self):
+        import os
+        base = {"PR_NUMBER": "7", "EXPECTED_HEAD_SHA": SHA, "REQUIRED_WORKFLOWS": "[]", "GITHUB_TOKEN": "t", "APP_TOKEN": "a"}
+        cases = [(SYNC.to_json(), "sync"), (sg.SyncShape("sync", head=SHA2, digest=SDIG, empty=True).to_json(), "unavailable"),
+                 ("", "unavailable"), ("{garbage", "unavailable"), (NOT_SYNC.to_json(), "not-sync")]
+        for raw, state in cases:
+            with self.subTest(state=state), mock.patch.dict(os.environ, {**base, "SYNC_SHAPE": raw}, clear=True), \
+                    mock.patch.object(gr, "run", return_value=0) as run:
+                self.assertEqual(gr.main(), 0)
+                self.assertEqual(run.call_args.kwargs["sync"].state, state)
 
 
 class HostileMetadataTests(unittest.TestCase):
