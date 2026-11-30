@@ -20,8 +20,10 @@ export interface SingleFlightOptions {
    * process. Unset means never take over.
    */
   maxRunMs?: number;
-  /** Called when a call takes over from a run that exceeded `maxRunMs`. */
+  /** Called when a call takes over from a run that exceeded `maxRunMs`. A throw is reported to `onCallbackError` and ignored. */
   onTakeover?: (info: { inFlightMs: number }) => void;
+  /** Receives errors thrown by `onTakeover`; they never affect the guard. */
+  onCallbackError?: (error: unknown) => void;
   now?: () => number;
 }
 
@@ -53,7 +55,12 @@ export function createSingleFlight(options: SingleFlightOptions = {}): SingleFli
           consecutiveSkips += 1;
           return { ran: false, inFlightMs, consecutiveSkips };
         }
-        options.onTakeover?.({ inFlightMs });
+        // A throwing callback must not leave the stuck run holding the guard.
+        try {
+          options.onTakeover?.({ inFlightMs });
+        } catch (error) {
+          try { options.onCallbackError?.(error); } catch { /* nothing left to do */ }
+        }
       }
       const mine = { startedAt: now() };
       current = mine;
