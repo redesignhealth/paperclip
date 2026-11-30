@@ -176,6 +176,14 @@ describe("task titles", () => {
     expect(await f.authority.execute({ tool: "set_task_title", callId: randomUUID(), arguments: args })).toMatchObject({ title: "Fix sign-in redirect", changed: true });
   });
 
+  it("rejects a native set_task_title call that omits onlyIfProvisional and leaves a user title alone", async () => {
+    const f = await server.fixture({ mode: "standard" });
+    await provisional(f);
+    await issueService(server.db).update(f.issueId, { title: "My chosen title" });
+    await expect(f.authority.execute({ tool: "set_task_title", callId: randomUUID(), arguments: { title: "Agent overwrite" } })).rejects.toThrow(/onlyIfProvisional/);
+    expect(await issueService(server.db).getById(f.issueId)).toMatchObject({ title: "My chosen title" });
+  });
+
   it("derives a receipt key from the native call id when the agent sends no key", async () => {
     const f = await server.fixture({ mode: "standard" });
     await provisional(f);
