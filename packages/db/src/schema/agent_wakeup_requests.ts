@@ -93,13 +93,6 @@ export const agentWakeupRequests = pgTable(
     chatCompletionIdempotencyUq: uniqueIndex("agent_wakeup_requests_chat_completion_uq")
       .on(table.companyId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} LIKE 'chat-completion:%'`),
-    // Live-wake probes (externalConversationStateSql runs one per conversation) can only
-    // test the payload issue id as a heap filter under RLS (`->>` is not LEAKPROOF), so
-    // keep the set they filter tiny: only queued/claimed/deferred rows are indexed.
-    companyActiveIdx: index("agent_wakeup_requests_company_active_idx")
-      .on(table.companyId)
-      .concurrently()
-      .where(sql`${table.status} IN ('queued', 'claimed', 'deferred_issue_execution')`),
     companyPayloadIssueIdx: index("agent_wakeup_requests_company_payload_issue_idx").on(
       table.companyId,
       sql`(${table.payload} ->> 'issueId')`,
