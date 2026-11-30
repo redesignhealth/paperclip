@@ -1,6 +1,6 @@
 {
-  "id": "aaf8166d-8fc3-4482-bd34-009ab651f618",
-  "prevId": "f257ba3e-2cbc-487a-9456-109ec77cd423",
+  "id": "b95ed42b-eba2-48e9-a7b3-135434ea4139",
+  "prevId": "65200396-22e3-4fe7-b9a2-3cd69fcf135a",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -16191,6 +16191,12 @@
           "notNull": true,
           "default": true
         },
+        "default_environment_id": {
+          "name": "default_environment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "interaction_resolver_governance": {
           "name": "interaction_resolver_governance",
           "type": "jsonb",
@@ -16261,7 +16267,21 @@
           "with": {}
         }
       },
-      "foreignKeys": {},
+      "foreignKeys": {
+        "companies_default_environment_id_environments_id_fk": {
+          "name": "companies_default_environment_id_environments_id_fk",
+          "tableFrom": "companies",
+          "tableTo": "environments",
+          "columnsFrom": [
+            "default_environment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -34866,6 +34886,100 @@
           "method": "btree",
           "with": {}
         },
+        "heartbeat_runs_company_ctx_issue_created_id_idx": {
+          "name": "heartbeat_runs_company_ctx_issue_created_id_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"context_snapshot\" ->> 'issueId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_issue_created_id_idx": {
+          "name": "heartbeat_runs_company_issue_created_id_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_null_issue_created_id_idx": {
+          "name": "heartbeat_runs_company_null_issue_created_id_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"issue_id\" IS NULL AND (\"heartbeat_runs\".\"context_snapshot\" ->> 'issueId') IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "heartbeat_runs_company_ctx_task_created_idx": {
           "name": "heartbeat_runs_company_ctx_task_created_idx",
           "columns": [
@@ -36242,6 +36356,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "new_agent_default_environment_id": {
+          "name": "new_agent_default_environment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "general": {
           "name": "general",
           "type": "jsonb",
@@ -36302,6 +36422,19 @@
           "tableTo": "environments",
           "columnsFrom": [
             "default_environment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "instance_settings_new_agent_default_environment_id_environments_id_fk": {
+          "name": "instance_settings_new_agent_default_environment_id_environments_id_fk",
+          "tableFrom": "instance_settings",
+          "tableTo": "environments",
+          "columnsFrom": [
+            "new_agent_default_environment_id"
           ],
           "columnsTo": [
             "id"
@@ -42222,6 +42355,71 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_company_execution_run_idx": {
+          "name": "issues_company_execution_run_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "execution_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"execution_run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_company_checkout_run_idx": {
+          "name": "issues_company_checkout_run_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "checkout_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"checkout_run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_company_issue_number_idx": {
+          "name": "issues_company_issue_number_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_number",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
