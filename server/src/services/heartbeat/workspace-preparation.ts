@@ -64,7 +64,7 @@ import type {
   ProjectExecutionWorkspacePolicy,
 } from "@paperclipai/shared";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { markRunPhase } from "./run-phase-timings.js";
+import { environmentKindFromDriver, environmentKindFromTarget, markRunPhase } from "./run-phase-timings.js";
 import type { NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/index.js";
 import type { NativeChatWorkspaceScope } from "../native-runtime/native-chat-workspace.js";
@@ -1061,7 +1061,13 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       .where(eq(heartbeatRuns.id, run.id));
   }
   const environmentAcquireStartedAtMs = Date.now();
-  markRunPhase(run.id, { adapterType: agent.adapterType, podRequestedAtMs: environmentAcquireStartedAtMs });
+  // Mark before acquire so a provisioning failure still reports kind and wait.
+  markRunPhase(run.id, {
+    adapterType: agent.adapterType,
+    podRequestedAtMs: environmentAcquireStartedAtMs,
+    environmentKind: environmentKindFromDriver(selectedEnvironmentForConfig?.driver)
+      ?? (selectedEnvironmentId === localEnvironment.id ? "local" : undefined),
+  });
   let acquiredEnvironment: Awaited<
     ReturnType<typeof envOrchestrator.acquireForRun>
   >;
@@ -1225,9 +1231,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
   const workspaceRealization = realizationResult.workspaceRealization;
   const executionTarget = realizationResult.executionTarget;
-  markRunPhase(run.id, {
-    environmentKind: executionTarget?.kind !== "remote" ? "local" : executionTarget.transport === "sandbox" ? "sandbox" : "ssh",
-  });
+  markRunPhase(run.id, { environmentKind: environmentKindFromTarget(executionTarget) });
   if (!pluginPrepared && !pluginTaskWorkspace && !isDotRun && issueId && (persistedNativeExecutionInput || nativeRecoveryExecutionWorkspaceId)
       && !(executionTarget?.kind === "remote" && (executionTarget.transport === "ssh"
         || (executionTarget.transport === "sandbox" && executionTarget.runnerTask)))) {

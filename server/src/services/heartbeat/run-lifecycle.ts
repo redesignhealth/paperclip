@@ -556,12 +556,6 @@ function buildRunEventRuntimeProgress(input: {
   };
 }
 
-/** Fill process_started_at for a run whose agent process start was not otherwise recorded (e.g. a reused warm pod). */
-export async function setHeartbeatRunProcessStartedAtIfUnset(db: Db, runId: string, at: Date) {
-  await db.update(heartbeatRuns).set({ processStartedAt: at, updatedAt: new Date() })
-    .where(and(eq(heartbeatRuns.id, runId), isNull(heartbeatRuns.processStartedAt)));
-}
-
 export async function persistHeartbeatRunProcessMetadata(
   db: Db,
   runId: string,

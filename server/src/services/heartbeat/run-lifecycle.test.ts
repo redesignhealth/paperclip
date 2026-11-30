@@ -149,14 +149,14 @@ describe.skipIf(!support.supported)("heartbeat lifecycle database wiring", () =>
   });
 
   it.each([
-    { kind: "local" as const, marks: { environmentKind: "local" as const }, expectPod: false },
-    {
-      kind: "sandbox" as const,
-      marks: { environmentKind: "sandbox" as const, podRequestedAtMs: Date.now() - 5_000, podReadyAtMs: Date.now() - 3_000,
-        agentStartedAtMs: Date.now() - 2_000, agentExitedAtMs: Date.now() - 500 },
-      expectPod: true,
-    },
-  ])("logs one phase-timings line when a $kind run is finalized", async ({ marks, expectPod }) => {
+    { kind: "local" as const, expectPod: false },
+    { kind: "sandbox" as const, expectPod: true },
+  ])("logs one phase-timings line when a $kind run is finalized", async ({ kind, expectPod }) => {
+    const now = Date.now();
+    const marks = kind === "local" ? { environmentKind: "local" as const } : {
+      environmentKind: "sandbox" as const, podRequestedAtMs: now - 5_000, podReadyAtMs: now - 3_000,
+      agentStartedAtMs: now - 2_000, agentExitedAtMs: now - 500,
+    };
     const created = new Date(Date.now() - 20_000);
     const { run, agent } = await fixture({ createdAt: created, startedAt: new Date(Date.now() - 9_000),
       contextSnapshot: { wakeReason: "issue_assigned" }, processStartedAt: new Date(Date.now() - 2_000) });
@@ -184,6 +184,21 @@ describe.skipIf(!support.supported)("heartbeat lifecycle database wiring", () =>
         expect(fields.inPodSetupMs).toBeNull();
         expect(fields.wrapUpMs).toBeNull();
       }
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("still logs kind and pod wait when a run fails during pod provisioning", async () => {
+    const { run } = await fixture({ createdAt: new Date(Date.now() - 20_000), startedAt: new Date(Date.now() - 9_000) });
+    markRunPhase(run.id, { adapterType: "paperclip_runner", environmentKind: "sandbox", podRequestedAtMs: Date.now() - 6_000 });
+    const info = vi.spyOn(logger, "info");
+    try {
+      await createHeartbeatLifecycle(db, callbacks(db)).setRunStatusIfRunning(run.id, "failed", { finishedAt: new Date() });
+      const lines = info.mock.calls.filter(([, message]) => message === "heartbeat run phase timings");
+      expect(lines).toHaveLength(1);
+      expect(lines[0][0]).toMatchObject({ environmentKind: "sandbox", status: "failed", podStartMs: null, inPodSetupMs: null, agentMs: null });
+      expect((lines[0][0] as { podWaitMs: number }).podWaitMs).toBeGreaterThanOrEqual(5_900);
     } finally {
       info.mockRestore();
     }

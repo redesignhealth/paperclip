@@ -4,8 +4,8 @@ import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-
 import { AsyncLocalStorage } from "node:async_hooks";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
-import { isHeartbeatRunTerminalStatus, setHeartbeatRunProcessStartedAtIfUnset } from "./run-lifecycle.js";
-import { markRunPhase } from "./run-phase-timings.js";
+import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { environmentKindFromTarget, markRunPhase } from "./run-phase-timings.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
   configuredPaperclipApiBaseUrl,
@@ -673,14 +673,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                     }
                   : {}),
               },
-              onTaskDispatched: async () => {
+              onTaskDispatched: () => {
                 markDispatchStarted();
-                // A reused warm pod never spawns a process, so onSpawn does not fire and
-                // process_started_at would stay empty. Dispatch is the equivalent moment.
-                if (executionTarget?.kind === "remote") {
-                  const at = new Date();
-                  markRunPhase(run.id, { agentStartedAtMs: at.getTime() }, { keepExisting: true });
-                  await setHeartbeatRunProcessStartedAtIfUnset(db, run.id, at).catch(() => {});
+                // In-memory mark only: nothing on the dispatch path waits on timing
+                // instrumentation, and process_started_at is deliberately not written
+                // here (the active-run watchdog uses it as a stall baseline).
+                if (environmentKindFromTarget(executionTarget) === "sandbox") {
+                  markRunPhase(run.id, { agentStartedAtMs: Date.now() }, { keepExisting: true });
                 }
               },
               runnerExecutionTarget: executionTarget,
@@ -726,7 +725,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               }).syncIssueSafely,
               onSpawn: async (meta) => {
                 markDispatchStarted();
-                markRunPhase(run.id, { agentStartedAtMs: Date.now() });
+                markRunPhase(run.id, { agentStartedAtMs: Date.now() }, { keepExisting: true });
                 await persistRunProcessMetadata(run.id, { ...meta, targetKind: executionTarget?.kind ?? "local" });
               },
             });
@@ -948,7 +947,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               },
               onSpawn: async (meta) => {
                 markDispatchStarted();
-                markRunPhase(run.id, { agentStartedAtMs: Date.now() });
+                markRunPhase(run.id, { agentStartedAtMs: Date.now() }, { keepExisting: true });
                 await persistRunProcessMetadata(run.id, {
                   pid: meta.pid,
                   processGroupId:

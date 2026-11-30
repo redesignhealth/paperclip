@@ -35,6 +35,8 @@ export interface RunPhaseTimings {
   queueWaitMs: number | null;
   setupMs: number | null;
   podStartMs: number | null;
+  /** Pod requested to pod ready, or to run end if the pod never became ready (provisioning failure). */
+  podWaitMs: number | null;
   inPodSetupMs: number | null;
   agentMs: number | null;
   wrapUpMs: number | null;
@@ -82,10 +84,29 @@ function ms(value: Date | number | null | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+const SKEW_TOLERANCE_MS = 1_000;
+
 function span(from: number | null, to: number | null): number | null {
   if (from === null || to === null) return null;
-  // Columns and marks come from different writers; tolerate sub-second skew.
-  return Math.max(0, Math.round(to - from));
+  const delta = Math.round(to - from);
+  // Columns and marks come from different writers: clamp small skew to 0, but a
+  // clearly inverted pair means a bad boundary, so report it as unmeasured.
+  if (delta < -SKEW_TOLERANCE_MS) return null;
+  return Math.max(0, delta);
+}
+
+export function environmentKindFromDriver(driver: string | null | undefined): RunEnvironmentKind | null {
+  if (driver === "local") return "local";
+  if (driver === "ssh") return "ssh";
+  if (driver === "sandbox" || driver === "plugin") return "sandbox";
+  return null;
+}
+
+export function environmentKindFromTarget(
+  target: { kind: string; transport?: string } | null | undefined,
+): RunEnvironmentKind {
+  if (!target || target.kind !== "remote") return "local";
+  return target.transport === "sandbox" ? "sandbox" : "ssh";
 }
 
 export function computeRunPhaseTimings(
@@ -110,6 +131,7 @@ export function computeRunPhaseTimings(
     queueWaitMs: span(createdAt, claimedAt),
     setupMs: sandbox ? span(claimedAt, podRequestedAt) : span(claimedAt, agentStartedAt),
     podStartMs: sandbox ? span(podRequestedAt, podReadyAt) : null,
+    podWaitMs: sandbox ? span(podRequestedAt, podReadyAt ?? finishedAt) : null,
     inPodSetupMs: sandbox ? span(podReadyAt, agentStartedAt) : null,
     agentMs: span(agentStartedAt, agentExitedAt ?? finishedAt),
     wrapUpMs: span(agentExitedAt, finishedAt),
