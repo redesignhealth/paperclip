@@ -171,6 +171,7 @@ import {
 import { initializeCloudRuntimeIdentity } from "./services/cloud-runtime-identity.js";
 import { systemdNotify } from "./services/systemd-notify.js";
 import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { createSingleFlight } from "./lib/single-flight.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -2000,6 +2001,13 @@ async function startServerWithDatabaseTeardown(
       await step("retention_sweep", runRetentionSweep);
     };
 
+    // The periodic recovery chain (reap, promote, resume, stranded-issue and
+    // dependency-wake reconciliation, watchdogs) can take longer than one
+    // scheduler interval. Without a guard every tick started another copy while
+    // earlier ones were still scanning, so the same expensive statements piled
+    // up and slowed each other further. One chain at a time; a tick that finds
+    // it still running skips it.
+    const periodicRecoveryChain = createSingleFlight();
     const createHeartbeatSchedulerTick = (scheduled: ReturnType<typeof registerScheduledWork>) => () => {
       // Track the outer async callback as well as the work it starts. Shutdown
       // can then wait through an already-running suppression check before it
@@ -2105,7 +2113,9 @@ async function startServerWithDatabaseTeardown(
         if (!(await heartbeat.resolveSchedulingSuppression()).suppressed) {
           // Periodically reap orphaned runs (5-min staleness threshold) and make sure
           // persisted queued work is still being driven forward.
-          trackHeartbeatSchedulerWork(heartbeat
+          if (periodicRecoveryChain.inFlight) {
+            logger.info("periodic heartbeat recovery still running from a previous tick; skipping this tick");
+          } else trackHeartbeatSchedulerWork(periodicRecoveryChain.run(() => heartbeat
             .reapOrphanedRuns({ staleThresholdMs: 5 * 60 * 1000 })
             .then(() => heartbeat.promoteDueScheduledRetries())
             .then(async (promotion) => {
@@ -2152,7 +2162,7 @@ async function startServerWithDatabaseTeardown(
             })
             .catch((err) => {
               logger.error({ err }, "periodic heartbeat recovery failed");
-            }));
+            })));
         }
       })().catch((err) => {
         logger.error({ err }, "heartbeat scheduler tick failed");
