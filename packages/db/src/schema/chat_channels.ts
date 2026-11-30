@@ -416,6 +416,12 @@ export const chatConversations = pgTable(
       sql`${table.state} in ('active', 'waiting', 'completed', 'unavailable', 'endpoint_removed')`,
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
+    // Live conversations only: the run-milestone sweep drives from these (a few
+    // hundred) rather than from every conversation ever opened.
+    index("chat_conversations_live_idx")
+      .on(table.companyId, table.endpointId, table.issueId)
+      .where(sql`${table.state} in ('active', 'waiting')`)
+      .concurrently(),
     uniqueIndex("chat_conversations_thread_uq").on(
       table.endpointId,
       table.externalConversationId,
@@ -689,6 +695,15 @@ export const chatActions = pgTable(
       .defaultNow(),
   },
   (table) => [
+    // Only acknowledged GitHub response comments that have not been finalized:
+    // `processed` rows with result.final = true are history and dominate the
+    // table. The predicate matches the stopped-run sweep's WHERE clause exactly.
+    index("chat_actions_github_response_live_idx")
+      .on(table.updatedAt)
+      .where(
+        sql`${table.kind} = 'github_response_comment' and ${table.status} = 'processed' and coalesce(${table.result}->>'final', 'false') <> 'true'`,
+      )
+      .concurrently(),
     uniqueIndex("chat_actions_provider_action_uq").on(
       table.endpointId,
       table.providerActionId,

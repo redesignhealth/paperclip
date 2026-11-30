@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import {
   chatActions, chatConversations, chatDeliveries, chatEndpoints,
   chatEndpointResources, chatGitHubConfigurations, chatMessageLinks, heartbeatRuns, issues,
@@ -139,6 +139,56 @@ export async function writeGitHubResponseComment(
       details: { deliveryId: source.delivery.id, final: input.final, ...receipt } });
   });
   return receipt;
+}
+
+/**
+ * Arms that bind run `alias` to the issue `issue` (a uuid expression) using only
+ * LEAKPROOF comparisons, so each can be an index condition under row-level
+ * security. The old test, coalesce(native_issue_id::text, context ->> 'issueId')
+ * = issue::text, had a cast and a jsonb operator, so the planner hashed every
+ * terminal run of the company instead. The arms are mutually exclusive:
+ * native id, else the issue_id column, else (legacy rows with neither) the
+ * context snapshot. Runs always set issue_id together with the snapshot id, so
+ * the middle arm matches the same rows the snapshot did.
+ */
+function runIssueBindingArms(alias: string, issue: SQL): SQL[] {
+  const run = sql.raw(alias);
+  return [
+    sql`${run}.native_issue_id = ${issue}`,
+    sql`${run}.native_issue_id::text is null and ${run}.issue_id = ${issue}`,
+    sql`${run}.native_issue_id is null and ${run}.issue_id is null and ${run}.context_snapshot->>'issueId' = ${issue}::text`,
+  ];
+}
+
+const anyOf = (conditions: SQL[]) => sql.join(conditions.map((condition) => sql`(${condition})`), sql` or `);
+
+/** Acknowledged GitHub response comments whose run stopped without a final reply; exported so its plan can be pinned under RLS. */
+export function buildStoppedGitHubResponseCommentsQuery(db: Db, limit: number) {
+  const issue = sql`${chatConversations.issueId}`;
+  // A correlated EXISTS per arm (not one OR) so each runs as an indexed probe
+  // for the few live candidate rows rather than as a hash join over all runs.
+  const latestStoppedRunExists = runIssueBindingArms("r", issue).map((bound) => sql`exists (select 1 from ${heartbeatRuns} r
+          where r.company_id = ${chatActions.companyId}
+          and r.agent_id = ${chatEndpoints.assignedAgentId}
+          and ${bound}
+          and r.status in ('succeeded', 'failed', 'interrupted', 'timed_out', 'cancelled')
+          and not (${anyOf(runIssueBindingArms("newer", issue).map((newerBound) => sql`exists (select 1 from ${heartbeatRuns} newer
+            where newer.company_id = r.company_id and newer.agent_id = r.agent_id
+            and ${newerBound}
+            and (newer.created_at, newer.id) > (r.created_at, r.id))`))})
+          and (${issues.status} = 'blocked' or r.active_identity_context_id is not null or exists (select 1 from ${chatMessageLinks} l
+            where l.company_id = ${chatActions.companyId} and l.endpoint_id = ${chatActions.endpointId}
+              and l.delivery_id = ${chatActions.deliveryId} and l.direction = 'inbound'
+              and (l.comment_id::text = r.context_snapshot->>'wakeCommentId'
+                or coalesce(r.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? l.comment_id::text))))`);
+  return db.select({ deliveryId: chatActions.deliveryId }).from(chatActions)
+      .innerJoin(chatConversations, and(eq(chatConversations.id, chatActions.conversationId), eq(chatConversations.companyId, chatActions.companyId)))
+      .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
+      .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, chatActions.companyId)))
+      .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
+        sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
+        sql`(${anyOf(latestStoppedRunExists)})`,
+      )).orderBy(asc(chatActions.updatedAt)).limit(limit);
 }
 
 export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
@@ -391,26 +441,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
     // Recovery can stop execution before a milestone publication is staged.
     // Revisit acknowledged requests with terminal execution, even after a
     // restart; successful acknowledgement is not successful task completion.
-    const stopped = await db.select({ deliveryId: chatActions.deliveryId }).from(chatActions)
-      .innerJoin(chatConversations, and(eq(chatConversations.id, chatActions.conversationId), eq(chatConversations.companyId, chatActions.companyId)))
-      .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
-      .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, chatActions.companyId)))
-      .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
-        sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
-        sql`exists (select 1 from ${heartbeatRuns} r where r.company_id = ${chatActions.companyId}
-          and r.agent_id = ${chatEndpoints.assignedAgentId}
-          and coalesce(r.native_issue_id::text, r.context_snapshot->>'issueId') = ${chatConversations.issueId}::text
-          and r.status in ('succeeded', 'failed', 'interrupted', 'timed_out', 'cancelled')
-          and not exists (select 1 from ${heartbeatRuns} newer where newer.company_id = r.company_id
-            and newer.agent_id = r.agent_id
-            and coalesce(newer.native_issue_id::text, newer.context_snapshot->>'issueId') = ${chatConversations.issueId}::text
-            and (newer.created_at, newer.id) > (r.created_at, r.id))
-          and (${issues.status} = 'blocked' or r.active_identity_context_id is not null or exists (select 1 from ${chatMessageLinks} l
-            where l.company_id = ${chatActions.companyId} and l.endpoint_id = ${chatActions.endpointId}
-              and l.delivery_id = ${chatActions.deliveryId} and l.direction = 'inbound'
-              and (l.comment_id::text = r.context_snapshot->>'wakeCommentId'
-                or coalesce(r.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? l.comment_id::text))))`,
-      )).orderBy(asc(chatActions.updatedAt)).limit(limit);
+    const stopped = await buildStoppedGitHubResponseCommentsQuery(db, limit);
     for (const row of stopped) if (row.deliveryId) await tryAcknowledge(row.deliveryId);
     return rows.length + stopped.length;
   }

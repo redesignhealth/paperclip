@@ -13,6 +13,7 @@ import {
   notExists,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -653,26 +654,22 @@ async function enqueueSafeNativeChatProgress(
   return inserted;
 }
 
-/**
- * Project only coarse run lifecycle into bound external conversations. Raw
- * output, errors, tool events, and reasoning stay in Paperclip. Idempotency is
- * keyed by run, milestone, and endpoint so polling and restarts are harmless.
- */
-export async function enqueueChatRunMilestones(
+const explicitlyAuthoredCommentReason = sql<boolean>`(
+  ${issueComments.metadata} ->> 'authorizationReason' = 'paperclip_runner_protocol'
+  or left(coalesce(${issueComments.metadata} ->> 'authorizationReason', ''), 6) = 'allow_'
+)`;
+
+/** Candidate page for run milestone projection; exported so its plan can be pinned under RLS. */
+export function buildChatRunMilestoneCandidateQuery(
   db: Db,
   input: {
-    publicBaseUrl?: string | null;
-    since?: Date;
-    limit?: number;
-  } = {},
-): Promise<number> {
-  const since = input.since ?? new Date(Date.now() - 24 * 60 * 60_000);
-  const limit = Math.max(1, Math.min(input.limit ?? 200, 1_000));
+    since: Date;
+    pageSize: number;
+    pageCursor: { updatedAt: Date; runId: string; conversationId: string } | null;
+  },
+) {
+  const { since, pageSize, pageCursor } = input;
   const issueIdFromContext = boundRunIssueIdSql();
-  const explicitlyAuthoredCommentReason = sql<boolean>`(
-    ${issueComments.metadata} ->> 'authorizationReason' = 'paperclip_runner_protocol'
-    or left(coalesce(${issueComments.metadata} ->> 'authorizationReason', ''), 6) = 'allow_'
-  )`;
   const milestoneFromStatus = sql<string>`case
     when ${heartbeatRuns.status} = 'queued' then 'queued'
     when ${heartbeatRuns.status} = 'running'
@@ -761,21 +758,27 @@ export async function enqueueChatRunMilestones(
         and continuation_wake.payload->>'issueId' = ${issueIdFromContext}
     )
   )`;
-  let inserted = 0;
-  let cursor: {
-    updatedAt: Date;
-    runId: string;
-    conversationId: string;
-  } | null = null;
-  const bindingsCache = new Map<
-    string,
-    Awaited<ReturnType<typeof resolveChatOriginPublicationBindings>>
-  >();
-  const providerInteractionCache = new Map<string, boolean>();
-  while (inserted < limit) {
-    const pageSize = Math.max(25, Math.min(200, limit - inserted));
-    const pageCursor: typeof cursor = cursor;
-    const rows: ChatRunMilestoneCandidate[] = await db
+  // The run-to-conversation join used to be
+  //   coalesce(native_issue_id::text, issue_id::text, <context ids>) = issue_id::text
+  // which contains casts and jsonb operators that are not LEAKPROOF, so under
+  // row-level security the planner cannot use any index for it and rescans
+  // every run of each assigned agent once per endpoint. Each arm below binds a
+  // run to a conversation with a plain uuid comparison (indexable), and the
+  // arms are mutually exclusive so together they select exactly the rows the
+  // coalesce did: native id, else issue_id column, else the context ids.
+  const bindingArms: SQL[] = [
+    sql`${heartbeatRuns.nativeIssueId} = ${chatConversations.issueId}`,
+    // `::text is null` is the same test as `is null`, written so the planner
+    // cannot add a bitmap over every run without a native id to the issue_id probe.
+    sql`${heartbeatRuns.nativeIssueId}::text is null and ${heartbeatRuns.issueId} = ${chatConversations.issueId}`,
+    // Legacy runs that only carry the id in their context snapshot. The extra
+    // IS NOT NULL test is implied by the match and lets the planner use the
+    // partial index over those few rows instead of every issue-less run.
+    sql`${heartbeatRuns.nativeIssueId} is null and ${heartbeatRuns.issueId} is null
+      and (${heartbeatRuns.contextSnapshot}->>'issueId' is not null or ${heartbeatRuns.contextSnapshot}->>'taskId' is not null)
+      and ${issueIdFromContext} = ${chatConversations.issueId}::text`,
+  ];
+  const arm = (binding: SQL) => db
       .select({
         runId: heartbeatRuns.id,
         runStatus: heartbeatRuns.status,
@@ -785,14 +788,14 @@ export async function enqueueChatRunMilestones(
         companyId: chatConversations.companyId,
         endpointId: chatConversations.endpointId,
         conversationId: chatConversations.id,
-        agentName: agents.name,
+        agentName: sql<string>`${agents.name}`,
       })
       .from(heartbeatRuns)
       .innerJoin(
         chatConversations,
         and(
           eq(chatConversations.companyId, heartbeatRuns.companyId),
-          sql`${issueIdFromContext} = ${chatConversations.issueId}::text`,
+          binding,
           inArray(chatConversations.state, ["active", "waiting"]),
         ),
       )
@@ -805,7 +808,9 @@ export async function enqueueChatRunMilestones(
           eq(chatEndpoints.assignedAgentId, heartbeatRuns.agentId),
         ),
       )
-      .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
+      // LEFT (the FK guarantees a row) keeps the planner from joining agents
+      // ahead of heartbeat_runs and probing the runs index once per agent.
+      .leftJoin(agents, eq(agents.id, heartbeatRuns.agentId))
       .leftJoin(
         chatPublications,
         and(
@@ -961,6 +966,50 @@ export async function enqueueChatRunMilestones(
         asc(chatConversations.id),
       )
       .limit(pageSize);
+  const [first, second, third] = bindingArms.map(arm);
+  // Positional ORDER BY (union members repeat the column name "id"):
+  // 4 = runUpdatedAt, 1 = runId, 8 = conversationId.
+  return first!
+    .unionAll(second!)
+    .unionAll(third!)
+    .orderBy(sql`4 asc`, sql`1 asc`, sql`8 asc`)
+    .limit(pageSize);
+}
+
+/**
+ * Project only coarse run lifecycle into bound external conversations. Raw
+ * output, errors, tool events, and reasoning stay in Paperclip. Idempotency is
+ * keyed by run, milestone, and endpoint so polling and restarts are harmless.
+ */
+export async function enqueueChatRunMilestones(
+  db: Db,
+  input: {
+    publicBaseUrl?: string | null;
+    since?: Date;
+    limit?: number;
+  } = {},
+): Promise<number> {
+  const since = input.since ?? new Date(Date.now() - 24 * 60 * 60_000);
+  const limit = Math.max(1, Math.min(input.limit ?? 200, 1_000));
+  let inserted = 0;
+  let cursor: {
+    updatedAt: Date;
+    runId: string;
+    conversationId: string;
+  } | null = null;
+  const bindingsCache = new Map<
+    string,
+    Awaited<ReturnType<typeof resolveChatOriginPublicationBindings>>
+  >();
+  const providerInteractionCache = new Map<string, boolean>();
+  while (inserted < limit) {
+    const pageSize = Math.max(25, Math.min(200, limit - inserted));
+    const pageCursor: typeof cursor = cursor;
+    const rows: ChatRunMilestoneCandidate[] = await buildChatRunMilestoneCandidateQuery(db, {
+      since,
+      pageSize,
+      pageCursor,
+    });
     if (rows.length === 0) break;
     const lastRow = rows.at(-1)!;
     cursor = {
