@@ -180,7 +180,7 @@ test('a missing head or a tool error throws instead of answering', async () => {
   }
 });
 
-test('the digest ignores gitattributes in the PR head and matches a bare scratch clone', async () => {
+test('the digest ignores gitattributes in the PR head and matches a bare scratch clone and the builder', async () => {
   const s = Fixture.scenario({
     base: { 'f.txt': 'one\ntwo\nthree\n' },
     fork: [[{ 'f.txt': 'one\nFORK\nthree\n' }, 'fork']],
@@ -207,9 +207,43 @@ test('the digest ignores gitattributes in the PR head and matches a bare scratch
     assert.equal(inCheckout.state, 'sync');
     assert.equal(inCheckout.digest, inBare.digest);
 
-    // Control: the builder's unhardened computation in the same checkout IS changed by the hostile attributes,
-    // so the equality above is the hardening at work and not a fixture that ignores attributes.
-    assert.notEqual(computeResolutionDiff(fx.dir, { head: h, base: inCheckout.base }).digest, inCheckout.digest);
+    // The builder (plain computeResolutionDiff in the checkout) is pinned the same way, so it agrees with the gate even
+    // though the checkout's work tree holds the hostile attributes.
+    assert.equal(computeResolutionDiff(fx.dir, { head: h, base: inCheckout.base }).digest, inCheckout.digest);
+  } finally {
+    fx.cleanup();
+    rmSync(bare, { recursive: true, force: true });
+  }
+});
+
+test('a sync step that brings in a changed .gitattributes gives the builder and the gate the same digest', async () => {
+  const { fx } = Fixture.scenario({
+    base: { 'f.txt': 'one\ntwo\nthree\n', 'g.txt': 'g1\ng2\n' },
+    fork: [[{ 'f.txt': 'one\nFORK\nthree\n', 'g.txt': 'g1\nFORKG\n' }, 'fork']],
+    // Upstream adds attributes that affect the conflicted file (merge driver), a changed file (-diff) and a fix target.
+    upstream: [[{ '.gitattributes': '* merge=union\nf.txt -diff\ng.txt -merge\n', 'f.txt': 'one\nUP\nthree\n', 'g.txt': 'g1\nUPG\n' }, 'up (#1)']],
+  });
+  const bare = mkdtempSync(join(tmpdir(), 'gate-verify-attrs-'));
+  try {
+    fx.git('checkout', '-q', '-b', 'sync', 'master');
+    try { fx.git('merge', '--no-ff', '--no-commit', 'upstream'); } catch { /* conflicts expected */ }
+    fx.write('f.txt', 'one\nFORK AND UP\nthree\n');
+    fx.write('g.txt', 'g1\nFORKG AND UPG\n');
+    fx.git('add', '-A');
+    fx.git('commit', '-q', '-m', 'Merge upstream');
+    fx.commit({ 'f.txt': 'one\nFORK AND UP 2\nthree\n', '.gitattributes': '* -diff\n' }, 'fix touching attributes');
+    const h = head(fx);
+
+    // Builder path: a normal checkout at the head, attributes live in its work tree.
+    const builder = computeResolutionDiff(fx.dir, {});
+    assert.ok(/\n@@ /.test(builder.document) && !builder.document.includes('Binary files'), 'diff text is not changed by the PR attributes');
+    assert.match(builder.document, /\n-<<<<<<< /, 'the conflict markers of the marker tree show (merge=union was not applied)');
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    execFileSync('git', ['-C', bare, 'fetch', '-q', fx.dir, `+${h}:refs/remotes/pr/head`, '+refs/remotes/origin/master:refs/remotes/origin/master', '+refs/remotes/upstream/master:refs/remotes/upstream/master']);
+    const gate = await verify(bare, h);
+    assert.equal(gate.state, 'sync');
+    assert.equal(gate.digest, builder.digest);
+    assert.equal((await verify(fx.dir, h)).digest, builder.digest);
   } finally {
     fx.cleanup();
     rmSync(bare, { recursive: true, force: true });

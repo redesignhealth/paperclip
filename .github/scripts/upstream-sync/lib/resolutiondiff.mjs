@@ -37,8 +37,25 @@ const DIFF_FLAGS = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-rename
 // A path is summarized (not shown) only when a script, not a person, owns its content.
 const isSummarized = (cls) => cls.kind === "mechanical" && cls.action !== "needs-generator";
 
-function treeDiff(cwd, from, to, { summarize }) {
-  const raw = git(cwd, [...PIN, "diff-tree", "-r", "-z", "--no-renames", "--raw", "--full-index", from, to]).stdout;
+// Gitattributes change both the marker tree (merge drivers, -merge, eol) and the diff text (-diff, binary, diff=
+// drivers). Left alone, git reads them from the work tree of whoever runs this, so the builder (a checkout of the PR
+// head) and the gate (a bare scratch repo) would disagree whenever a PR touches a .gitattributes. Every git call that
+// reads attributes is therefore pinned to the BASE commit (fork master, the same trusted tree for both): `attr.tree`
+// overrides the work tree in a checkout (checked on git 2.54 for merge-tree and diff). It needs git >= 2.41; an older
+// git would ignore the setting silently, so buildResolutionDiff refuses to run on one.
+export const MIN_GIT = [2, 41];
+const attrPin = (base) => ["-c", `attr.tree=${base}`];
+
+function assertGitSupportsAttrPin(cwd) {
+  const out = gitOut(cwd, ["--version"]);
+  const m = /git version (\d+)\.(\d+)/.exec(out);
+  if (!m || Number(m[1]) < MIN_GIT[0] || (Number(m[1]) === MIN_GIT[0] && Number(m[2]) < MIN_GIT[1])) {
+    throw new Error(`git ${MIN_GIT.join(".")} or newer is required to pin gitattributes (attr.tree); found: ${out}`);
+  }
+}
+
+function treeDiff(cwd, from, to, { summarize, base }) {
+  const raw = git(cwd, [...attrPin(base), ...PIN, "diff-tree", "-r", "-z", "--no-renames", "--raw", "--full-index", from, to]).stdout;
   const parts = raw.split("\0");
   const changes = [];
   for (let i = 0; i + 1 < parts.length; i += 2) {
@@ -56,7 +73,7 @@ function treeDiff(cwd, from, to, { summarize }) {
   mechanical.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   let diffText = "";
   if (hunkPaths.length > 0) {
-    diffText = git(cwd, ["--literal-pathspecs", ...PIN, "diff", ...DIFF_FLAGS, from, to, "--", ...hunkPaths]).stdout;
+    diffText = git(cwd, ["--literal-pathspecs", ...attrPin(base), ...PIN, "diff", ...DIFF_FLAGS, from, to, "--", ...hunkPaths]).stdout;
   }
   return { mechanical, diffText };
 }
@@ -86,6 +103,7 @@ export function emptyDocument(base, head, merges) {
 
 /** Build the document for `head` against `base`. Returns { document, digest, files, changed_lines, chars, ... }. */
 export function buildResolutionDiff(cwd, { head, base }) {
+  assertGitSupportsAttrPin(cwd);
   const chain = gitOut(cwd, ["rev-list", "--first-parent", "--reverse", `${base}..${head}`]).split("\n").filter(Boolean);
   const emptyTree = gitOut(cwd, ["hash-object", "-t", "tree", "/dev/null"]);
   const out = [`format: ${FORMAT}`, `base: ${base}`, `head: ${head}`];
@@ -100,14 +118,14 @@ export function buildResolutionDiff(cwd, { head, base }) {
     let summarize = false;
     if (parents.length === 2) {
       out.push(`== commit ${sha} merge upstream ${parents[1]} ==`);
-      const merged = mergeTree(cwd, parents[0], parents[1], { pin: true });
+      const merged = mergeTree(cwd, parents[0], parents[1], { pin: true, attrTree: base });
       from = merged.tree;
       summarize = true;
     } else {
       out.push(`== commit ${sha} own ==`);
       from = parents.length === 1 ? gitOut(cwd, ["rev-parse", `${parents[0]}^{tree}`]) : emptyTree;
     }
-    const { mechanical, diffText } = treeDiff(cwd, from, tree, { summarize });
+    const { mechanical, diffText } = treeDiff(cwd, from, tree, { summarize, base });
     for (const m of mechanical) {
       out.push(`mechanical ${m.rule} ${m.path} ${m.status === "D" ? "deleted" : m.newBlob}`);
       mechanicalFiles += 1;

@@ -45,9 +45,10 @@ export function isAncestor(cwd, ancestor, descendant) {
 /**
  * Run `fn` with git pinned away from every configuration the PR or the machine could influence, then restore the
  * environment. The scratch repository is made by the gate and holds only fetched objects, so its own config is empty;
- * this also drops the global and system config, any config passed through the environment (for example a credential
- * header used to fetch), and takes gitattributes from a TRUSTED tree: `attr.tree` is fork master's commit B. Without
- * it, a `.gitattributes` in the PR head (`merge=union`, `-diff`, ...) could change the marker tree or the diff text
+ * this also drops the global and system config and any config passed through the environment (for example a credential
+ * header used to fetch). Gitattributes are pinned to fork master's commit B inside buildResolutionDiff itself, for the
+ * builder and the gate alike; the `attr.tree` here is a second, identical pin for anything else run in this scope. Without
+ * the pin, a `.gitattributes` in the PR head (`merge=union`, `-diff`, ...) could change the marker tree or the diff text
  * and so what the digest stands for. Hooks are off, and external diff and textconv are already disabled by the diff
  * flags in resolutiondiff.mjs.
  */
