@@ -9,12 +9,17 @@ import { and, eq, sql } from "drizzle-orm";
  *    index condition when every function over a column of the scanned table is
  *    LEAKPROOF. `->>` and the `coalesce(...)` around it are not, so they can only be
  *    heap filters (detoasting the whole jsonb of each row they see).
- *  - Cheap, selective "not exists" checks come first. AND short-circuits left to right
- *    inside CASE, so the jsonb-filtering ones run last and only for conversations that
- *    passed everything else.
- *  - Runs are matched on the plain uuid `issue_id` (index condition), and only legacy
- *    rows with a null `issue_id` fall back to the jsonb/native expression, bounded to
- *    the handful of queued/running runs.
+ *  - Cheap, selective "not exists" checks are written first, with the jsonb-filtering
+ *    ones last. Postgres does not guarantee AND evaluation order (the planner may order
+ *    quals by estimated cost), so this is a readability and best-effort hint only:
+ *    every probe must stay bounded by an index on its own.
+ *  - Runs are matched on the plain uuid `issue_id` (index condition). Only legacy rows
+ *    with a null `issue_id` fall back to the jsonb/native expression. The fallback is
+ *    split in two so the first branch's predicate (`issue_id IS NULL AND
+ *    context_snapshot->>'issueId' IS NOT NULL`) implies the WHERE clause of the partial
+ *    index heartbeat_runs_company_null_issue_created_id_idx (migration 0396) and can use
+ *    it. The second branch covers rows with no snapshot issueId (taskId / native issue
+ *    id only) and is bounded by the handful of queued/running runs.
  *  - Wake requests have no plain issue column yet, so the jsonb test is a filter over
  *    the company's queued/claimed/deferred rows, served by the partial index
  *    agent_wakeup_requests_company_active_idx.
@@ -40,8 +45,13 @@ export function externalConversationStateSql() {
       and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
         and r.issue_id = c.issue_id and r.status in ('queued', 'running', 'scheduled_retry'))
       and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
-        and r.issue_id is null and r.status in ('queued', 'running', 'scheduled_retry')
-        and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId', r.native_issue_id::text) = c.issue_id::text)
+        and r.issue_id is null and (r.context_snapshot->>'issueId') is not null
+        and r.status in ('queued', 'running', 'scheduled_retry')
+        and r.context_snapshot->>'issueId' = c.issue_id::text)
+      and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
+        and r.issue_id is null and (r.context_snapshot->>'issueId') is null
+        and r.status in ('queued', 'running', 'scheduled_retry')
+        and coalesce(r.context_snapshot->>'taskId', r.native_issue_id::text) = c.issue_id::text)
       and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id
         and w.status in ('queued', 'claimed', 'deferred_issue_execution')
         and coalesce(w.payload->>'issueId', w.payload->>'taskId', w.payload->'_paperclipWakeContext'->>'issueId') = c.issue_id::text

@@ -109,6 +109,7 @@ describeEmbeddedPostgres("externalConversationStateSql (RLS app role)", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
+    await Promise.allSettled([ownerDb?.$client.end({ timeout: 1 }), db?.$client.end({ timeout: 1 })]);
     await tempDb?.cleanup();
   });
 
@@ -159,7 +160,7 @@ describeEmbeddedPostgres("externalConversationStateSql (RLS app role)", () => {
     let agentId = "";
     let n = 0;
     beforeAll(async () => {
-      const seeded = await seedCompany(60);
+      const seeded = await seedCompany(150);
       companyId = seeded.companyId;
       agentId = seeded.agentId;
     }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
@@ -214,6 +215,36 @@ describeEmbeddedPostgres("externalConversationStateSql (RLS app role)", () => {
       const other = await nextWaitingIssue();
       await insertRun(null, { status: "running", issueId: await issueOf(companyId, 4), context: { issueId: await issueOf(companyId, 4) } });
       await expectState(other, "waiting");
+    });
+
+    it("matches legacy rows (null issue_id) by snapshot issueId, taskId or native id, and ignores terminal ones", async () => {
+      // Rows whose issue_id could not be derived: only the jsonb / native columns name the issue.
+      const byIssueId = await nextWaitingIssue();
+      await insertRun(null, { status: "queued", issueId: null, context: { issueId: byIssueId, taskId: "ignored" } });
+      await expectState(byIssueId, "active");
+
+      const byTaskId = await nextWaitingIssue();
+      await insertRun(null, { status: "queued", issueId: null, context: { taskId: byTaskId } });
+      await expectState(byTaskId, "active");
+
+      const byNative = await nextWaitingIssue();
+      await insertRun(null, { status: "scheduled_retry", issueId: null, nativeIssueId: byNative });
+      await expectState(byNative, "active");
+
+      const terminalLegacy = await nextWaitingIssue();
+      await insertRun(null, { status: "cancelled", issueId: null, context: { issueId: terminalLegacy } });
+      await expectState(terminalLegacy, "waiting");
+    });
+
+    it("matches a run on its issue_id column, not on a different issue named in its snapshot (intentional change)", async () => {
+      const linkedTo = await nextWaitingIssue();
+      const named = await nextWaitingIssue();
+      await insertRun(null, { status: "running", issueId: linkedTo, context: { issueId: named } });
+      // The previous statement trusted the snapshot; the new one trusts the plain column.
+      expect(await stateOf(named, "previous")).toBe("active");
+      expect(await stateOf(named, "new")).toBe("waiting");
+      expect(await stateOf(linkedTo, "previous")).toBe("waiting");
+      expect(await stateOf(linkedTo, "new")).toBe("active");
     });
 
     it("treats queued/claimed/deferred wake requests as live unless their run already succeeded", async () => {
@@ -288,12 +319,12 @@ describeEmbeddedPostgres("externalConversationStateSql (RLS app role)", () => {
           select gen_random_uuid(), ${cid}::uuid, ${aid}::uuid, 'succeeded', 'manual', now() - (r || ' seconds')::interval,
             md5(${cid} || ((r % ${n}::int) + 1)::text)::uuid,
             jsonb_build_object('issueId', md5(${cid} || ((r % ${n}::int) + 1)::text),
-              'wide', (select string_agg(md5(random()::text || x), '') from generate_series(1, 300) x)),
+              'wide', repeat(md5(r::text), 300)),
             '{}'::jsonb from generate_series(1, ${n * 4}::int) r`);
         await ownerDb.execute(sql`insert into agent_wakeup_requests (id, company_id, agent_id, source, status, payload, requested_at)
           select gen_random_uuid(), ${cid}::uuid, ${aid}::uuid, 'automation', 'finished',
             jsonb_build_object('issueId', md5(${cid} || ((r % ${n}::int) + 1)::text),
-              'wide', (select string_agg(md5(random()::text || x), '') from generate_series(1, 100) x)),
+              'wide', repeat(md5(r::text), 100)),
             now() - (r || ' seconds')::interval from generate_series(1, ${n * 8}::int) r`);
       };
       await seedHistory(companyId, agentId, 3000);
@@ -303,12 +334,12 @@ describeEmbeddedPostgres("externalConversationStateSql (RLS app role)", () => {
         select gen_random_uuid(), ${companyId}::uuid, ${agentId}::uuid, 'running', 'manual',
           case when g % 2 = 0 then md5(${companyId} || (g + 100)::text)::uuid end,
           jsonb_build_object('issueId', md5(${companyId} || (g + 100)::text),
-            'wide', (select string_agg(md5(random()::text || x), '') from generate_series(1, 300) x))
+            'wide', repeat(md5(g::text), 300))
         from generate_series(1, 12) g`);
       await ownerDb.execute(sql`insert into agent_wakeup_requests (id, company_id, agent_id, source, status, payload)
         select gen_random_uuid(), ${companyId}::uuid, ${agentId}::uuid, 'automation', 'queued',
           jsonb_build_object('issueId', md5(${companyId} || (g + 100)::text),
-            'wide', (select string_agg(md5(random()::text || x), '') from generate_series(1, 100) x))
+            'wide', repeat(md5(g::text), 100))
         from generate_series(1, 30) g`);
       for (const t of ["issues", "chat_conversations", "chat_endpoints", "heartbeat_runs", "agent_wakeup_requests"]) {
         await ownerDb.execute(sql.raw(`analyze ${t}`));
@@ -351,6 +382,10 @@ describeEmbeddedPostgres("externalConversationStateSql (RLS app role)", () => {
         const runScans = nodes.filter((nd) => (nd["Index Name"] ?? "").startsWith("heartbeat_runs_company_issue_created"));
         expect(runScans.map((nd) => nd["Index Cond"]).join(" | ")).toContain("issue_id = c.issue_id");
         expect(runScans.map((nd) => nd["Index Cond"]).join(" | ")).toContain("issue_id IS NULL");
+        // The legacy fallback must use the partial index from 0396; its predicate has to imply that index's WHERE clause.
+        const runIndexNames = onTable("heartbeat_runs").map((nd) => nd["Index Name"]);
+        expect(runIndexNames).toContain("heartbeat_runs_company_null_issue_created_id_idx");
+        expect(runIndexNames).toContain("heartbeat_runs_company_issue_created_idx");
         for (const nd of onTable("heartbeat_runs")) {
           expect(nd["Node Type"]).not.toContain("Seq Scan");
           expect(nd["Rows Removed by Filter"] ?? 0).toBeLessThanOrEqual(15);
