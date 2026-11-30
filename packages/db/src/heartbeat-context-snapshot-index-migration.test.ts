@@ -25,6 +25,7 @@ d("heartbeat context_snapshot expression index migration", () => {
     const idx = await sql`SELECT indexname FROM pg_indexes WHERE tablename IN ('heartbeat_runs','agent_wakeup_requests')`;
     const names = idx.map((r) => r.indexname as string);
     expect(names).toContain("heartbeat_runs_company_ctx_issue_created_idx");
+    expect(names).toContain("heartbeat_runs_company_ctx_issue_created_id_idx");
     expect(names).toContain("heartbeat_runs_company_ctx_task_created_idx");
     expect(names).toContain("heartbeat_runs_company_ctx_taskkey_created_idx");
     expect(names).toContain("heartbeat_runs_company_ctx_paperclip_issue_created_idx");
@@ -36,7 +37,14 @@ d("heartbeat context_snapshot expression index migration", () => {
       "EXPLAIN SELECT id FROM heartbeat_runs WHERE company_id = '00000000-0000-0000-0000-000000000001' AND context_snapshot ->> 'issueId' = 'x' ORDER BY created_at DESC, id DESC LIMIT 1",
     );
     const planText = plan.map((r) => Object.values(r)[0]).join("\n");
-    expect(planText).toContain("heartbeat_runs_company_ctx_issue_created_idx");
+    // 0395 added a second index with the same leading columns that also
+    // covers the id tiebreak, so on an empty table either issue-key index is a
+    // valid pick. What matters is that an issueId expression index is used
+    // rather than a seq scan or the company/created_at index.
+    expect(planText).toMatch(
+      /heartbeat_runs_company_ctx_issue_created_(id_)?idx/,
+    );
+    expect(planText).not.toContain("heartbeat_runs_company_created_at_desc_idx");
 
     const taskPlan = await sql.unsafe(
       "EXPLAIN SELECT id FROM heartbeat_runs WHERE company_id = '00000000-0000-0000-0000-000000000001' AND context_snapshot ->> 'taskId' = 'x' ORDER BY created_at DESC, id DESC LIMIT 1",

@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
+import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import {
+  buildLatestIssueRunQuery,
   getLatestIssueRun,
+  issueConditions,
   getLatestIssueRunForAgent,
   getLatestIssueRunSince,
 } from "../services/recovery/latest-issue-run.js";
@@ -23,6 +26,8 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+type PlanNode = { "Node Type": string; "Index Name"?: string; Plans?: PlanNode[] };
+
 describeEmbeddedPostgres("recovery latest-issue-run lookups", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -30,7 +35,7 @@ describeEmbeddedPostgres("recovery latest-issue-run lookups", () => {
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-latest-issue-run-");
     db = createDb(tempDb.connectionString);
-  }, 20_000);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
     await tempDb?.cleanup();
@@ -129,15 +134,21 @@ describeEmbeddedPostgres("recovery latest-issue-run lookups", () => {
     `);
     await db.execute(sql`analyze heartbeat_runs`);
 
-    const plan = await db.execute(sql`
-      explain (format json)
-      select id from heartbeat_runs
-      where company_id = ${companyId}::uuid and context_snapshot ->> 'issueId' = ${targetIssue}
-      order by created_at desc nulls last, id desc nulls last
-      limit 1
-    `);
-    const text = JSON.stringify(plan);
-    expect(text).toContain("heartbeat_runs_company_ctx_issue_created_id_idx");
-    expect(text).not.toContain('"Node Type":"Sort"');
+    const { sql: querySql, params } = buildLatestIssueRunQuery(db, issueConditions(companyId, targetIssue)).toSQL();
+    const pg = postgres(tempDb!.connectionString, { max: 1 });
+    let rows;
+    try {
+      rows = await pg.unsafe(`explain (format json) ${querySql}`, params as never[]);
+    } finally {
+      await pg.end();
+    }
+    const root = (rows[0] as Record<string, unknown>)["QUERY PLAN"] as Array<{ Plan: PlanNode }>;
+    const nodes: PlanNode[] = [];
+    const walk = (n: PlanNode) => { nodes.push(n); n.Plans?.forEach(walk); };
+    walk(root[0]!.Plan);
+    const types = nodes.map((n) => n["Node Type"]);
+    expect(types).not.toContain("Sort");
+    expect(types).not.toContain("Incremental Sort");
+    expect(nodes.map((n) => n["Index Name"])).toContain("heartbeat_runs_company_ctx_issue_created_id_idx");
   });
 });

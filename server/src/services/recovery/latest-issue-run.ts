@@ -26,17 +26,21 @@ const latestRunColumns = {
 
 const latestRunOrder = sql`${heartbeatRuns.createdAt} desc nulls last, ${heartbeatRuns.id} desc nulls last`;
 
-async function selectLatestIssueRun(db: Db, conditions: SQL[]) {
+// Exported so tests can EXPLAIN the exact production query.
+export function buildLatestIssueRunQuery(db: Db, conditions: SQL[]) {
   return db
     .select(latestRunColumns)
     .from(heartbeatRuns)
     .where(and(...conditions))
     .orderBy(latestRunOrder)
-    .limit(1)
-    .then((rows) => rows[0] ?? null);
+    .limit(1);
 }
 
-function issueConditions(companyId: string, issueId: string) {
+async function selectLatestIssueRun(db: Db, conditions: SQL[]) {
+  return buildLatestIssueRunQuery(db, conditions).then((rows) => rows[0] ?? null);
+}
+
+export function issueConditions(companyId: string, issueId: string) {
   return [
     eq(heartbeatRuns.companyId, companyId),
     sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
