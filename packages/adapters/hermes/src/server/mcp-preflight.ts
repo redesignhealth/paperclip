@@ -9,14 +9,21 @@ import type { AdapterRuntimeMcpServer } from "@paperclipai/adapter-utils";
 export const HERMES_MCP_PREFLIGHT_TIMEOUT_MS = 30_000;
 /** A timed-out server is re-probed once with a fresh connection before it is declared failed. */
 const MAX_TIMEOUT_ATTEMPTS = 2;
+/**
+ * Total preflight budget per server across both attempts. Kept clearly under the 60s default
+ * Stop wait; never lower than the per-attempt limit, so an operator override is not truncated.
+ */
+export const HERMES_MCP_PREFLIGHT_TOTAL_BUDGET_MS = 45_000;
+/** A retry with less than this left in the total budget is skipped. */
+const MIN_RETRY_BUDGET_MS = 1_000;
 const MAX_PREFLIGHT_TIMEOUT_MS = 120_000;
 const PREFLIGHT_TIMEOUT_ENV = "PAPERCLIP_HERMES_MCP_PREFLIGHT_TIMEOUT_MS";
 
 /** Operator override via env; invalid values fall back to the default, large ones are capped. */
 export function resolveHermesMcpPreflightTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-  const parsed = Number(env[PREFLIGHT_TIMEOUT_ENV]);
-  if (!Number.isFinite(parsed) || parsed <= 0) return HERMES_MCP_PREFLIGHT_TIMEOUT_MS;
-  return Math.min(Math.floor(parsed), MAX_PREFLIGHT_TIMEOUT_MS);
+  const parsed = Math.floor(Number(env[PREFLIGHT_TIMEOUT_ENV]));
+  if (!Number.isFinite(parsed) || parsed < 1) return HERMES_MCP_PREFLIGHT_TIMEOUT_MS;
+  return Math.min(parsed, MAX_PREFLIGHT_TIMEOUT_MS);
 }
 const MAX_TOOL_PAGES = 20;
 const MAX_LISTED_TOOLS = 2000;
@@ -70,6 +77,13 @@ export interface HermesMcpPreflightResult {
 
 export interface HermesMcpPreflightOptions {
   timeoutMs?: number;
+  /** Total budget per server across attempts; defaults to 45s (at least `timeoutMs`). */
+  totalBudgetMs?: number;
+}
+
+function formatLimit(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  return Number.isInteger(ms / 1000) ? `${ms / 1000}s` : `${(ms / 1000).toFixed(1)}s`;
 }
 
 class PreflightDeadlineError extends Error {}
@@ -138,20 +152,32 @@ type PreflightOneResult = {
   summary?: HermesMcpPreflightServerSummary;
 };
 
-/** Runs one attempt; if it times out, retries once (fresh client). Other failures are final. */
+/**
+ * Runs one attempt; if it times out, retries once (fresh client) within the remaining total
+ * budget. Other failures are final.
+ */
 async function preflightOne(
   server: AdapterRuntimeMcpServer,
   serverKey: string,
   timeoutMs: number,
+  totalBudgetMs: number,
 ): Promise<PreflightOneResult> {
+  const startedAt = Date.now();
   let result = await preflightAttempt(server, serverKey, timeoutMs);
   for (let attempt = 2; attempt <= MAX_TIMEOUT_ATTEMPTS && result.failure?.code === "timeout"; attempt++) {
-    result = await preflightAttempt(server, serverKey, timeoutMs);
+    const remaining = totalBudgetMs - (Date.now() - startedAt);
+    if (remaining < MIN_RETRY_BUDGET_MS) break;
+    const retryMs = Math.min(timeoutMs, remaining);
+    result = await preflightAttempt(server, serverKey, retryMs);
     if (result.failure?.code === "timeout") {
+      const limits =
+        retryMs === timeoutMs
+          ? `${formatLimit(timeoutMs)} each`
+          : `${formatLimit(timeoutMs)} and ${formatLimit(retryMs)}`;
       result = {
         failure: {
           ...result.failure,
-          message: `${result.failure.message} (${attempt} attempts of ${Math.round(timeoutMs / 1000)}s each)`,
+          message: `${result.failure.message} (${attempt} attempts of ${limits})`,
         },
       };
     }
@@ -259,8 +285,9 @@ export async function preflightHermesMcpServers(
     throw new Error("MCP preflight requires one server key per runtime MCP server");
   }
   const timeoutMs = options.timeoutMs ?? resolveHermesMcpPreflightTimeoutMs();
+  const totalBudgetMs = Math.max(options.totalBudgetMs ?? HERMES_MCP_PREFLIGHT_TOTAL_BUDGET_MS, timeoutMs);
   const outcomes = await Promise.all(
-    servers.map((server, i) => preflightOne(server, serverKeys[i]!, timeoutMs)),
+    servers.map((server, i) => preflightOne(server, serverKeys[i]!, timeoutMs, totalBudgetMs)),
   );
   const failures = outcomes.flatMap((o) => (o.failure ? [o.failure] : []));
   const summaries = outcomes.flatMap((o) => (o.summary ? [o.summary] : []));
