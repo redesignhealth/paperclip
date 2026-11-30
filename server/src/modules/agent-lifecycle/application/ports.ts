@@ -31,6 +31,8 @@ export interface LifecycleDriver {
   runPlugin(agent: LifecycleAgent, pluginId: string): Promise<"complete" | "pending">;
   /** Notify the scheduler only after readiness has committed. */
   onReady?(agent: LifecycleAgent): Promise<void>;
+  /** Called once termination has committed. Must not throw or wait on external services. */
+  onTerminated?(agent: LifecycleAgent): Promise<void>;
 }
 
 export interface LifecycleFailure {

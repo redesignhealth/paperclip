@@ -5,6 +5,7 @@ import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
+import { archiveCatalogAgentOnTerminate } from "./agent-catalog-archive.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 
 export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
@@ -13,6 +14,9 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
   return {
     async onReady(agent) {
       await heartbeat.resumeQueuedRunsForAgent(agent.companyId, agent.id);
+    },
+    async onTerminated(agent) {
+      void archiveCatalogAgentOnTerminate(agent);
     },
     async requiredPluginIds(agent) {
       if (agent.lifecycleRequiredPluginIds !== null) return agent.lifecycleRequiredPluginIds;
