@@ -62,7 +62,7 @@
     "server/src/__tests__/health.test.ts": 3664,
     "server/src/__tests__/heartbeat-dependency-scheduling.test.ts": 22771,
     "server/src/__tests__/heartbeat-issue-liveness-escalation.test.ts": 26411,
-    "server/src/__tests__/heartbeat-process-recovery.test.ts": 165058,
+    "server/src/__tests__/heartbeat-process-recovery.test.ts": 590000,
     "server/src/__tests__/inbox-agent-policy-routes.test.ts": 17418,
     "server/src/__tests__/inbox-archive-routes.test.ts": 18276,
     "server/src/__tests__/instance-database-backups-routes.test.ts": 3602,

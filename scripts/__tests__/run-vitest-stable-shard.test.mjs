@@ -50,8 +50,8 @@ function dryRunJson(args, envOverrides = {}) {
   return JSON.parse(result.stdout);
 }
 
-const SHARD_COUNT = 12;
-const SERIALIZED_SHARD_COUNT = 9;
+const SHARD_COUNT = 6;
+const SERIALIZED_SHARD_COUNT = 4;
 
 test("the general-server shards form a complete, non-overlapping partition", () => {
   const shards = Array.from({ length: SHARD_COUNT }, (_, index) =>
