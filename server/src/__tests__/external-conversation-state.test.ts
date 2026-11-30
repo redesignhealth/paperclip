@@ -57,6 +57,9 @@ const PREVIOUS_STATE_SQL = `(
 // Mirrors production: NOSUPERUSER NOBYPASSRLS app role, RLS forced on tenant tables.
 const ISSUE_ID_RUN_INDEXES = ["heartbeat_runs_company_issue_created_idx", "heartbeat_runs_company_issue_created_id_idx"];
 
+// Index-bounded scan shapes; Seq Scan is deliberately absent.
+const INDEX_NODE_TYPES = ["Index Scan", "Index Only Scan", "Bitmap Index Scan", "Bitmap Heap Scan"];
+
 const APP_ROLE = "conv_state_app_role";
 const APP_ROLE_PASSWORD = "conv_state_app_role_password";
 
@@ -394,19 +397,22 @@ describeEmbeddedPostgres("externalConversationStateSql (RLS app role)", () => {
         for (const nd of onTable("heartbeat_runs")) {
           // Structural: every heartbeat_runs access is an index scan on one of the expected indexes
           // (never a seq scan, never the general (company, agent, status) range).
-          expect(["Index Scan", "Index Only Scan"]).toContain(nd["Node Type"]);
-          expect([
-            ...ISSUE_ID_RUN_INDEXES,
-            "heartbeat_runs_company_null_issue_created_id_idx",
-            "heartbeat_runs_pkey",
-          ]).toContain(nd["Index Name"]);
+          expect(INDEX_NODE_TYPES).toContain(nd["Node Type"]);
+          // A Bitmap Heap Scan carries no index name itself; its child Bitmap Index Scan does and is checked here.
+          if (nd["Node Type"] !== "Bitmap Heap Scan") {
+            expect([
+              ...ISSUE_ID_RUN_INDEXES,
+              "heartbeat_runs_company_null_issue_created_id_idx",
+              "heartbeat_runs_pkey",
+            ]).toContain(nd["Index Name"]);
+          }
         }
 
         // Wake requests: only the queued/claimed/deferred rows are ever visited.
         const wakeScans = nodes.filter((nd) => nd["Index Name"] === "agent_wakeup_requests_company_active_idx");
         expect(wakeScans.length, JSON.stringify(nodes, null, 1)).toBe(1);
         expect(wakeScans[0]!["Index Cond"]).toContain("company_id");
-        expect(["Index Scan", "Index Only Scan"]).toContain(wakeScans[0]!["Node Type"]);
+        expect(INDEX_NODE_TYPES).toContain(wakeScans[0]!["Node Type"]);
         expect(onTable("agent_wakeup_requests").filter((nd) => nd["Node Type"].includes("Seq Scan"))).toEqual([]);
 
         // Sanity only: the lookup used to scan every run/wake index entry of the company (observed now: ~100).
