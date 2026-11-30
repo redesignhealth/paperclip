@@ -1,0 +1,70 @@
+name: Sync generated files
+
+# TECH-11383: an upstream-sync PR must not carry a stale or hand-edited generated file. The merge gate cannot run the
+# generators (repo code), so this unprivileged job does: for a head with a merge commit above fork master it re-runs
+# every generator the PR could affect and fails on any difference from the committed output
+# (`upstream-sync/cli.mjs verify-generated`, the same step `check` runs per merge).
+#
+# Like k8s-sandbox-kind, the job always reports a result on pull requests (so it counts toward `ci-aggregate`: a
+# workflow with an unfiltered pull_request trigger is required by path_filter.py) and skips its work unless the head
+# is merge-shaped. The script runs from a separate checkout of the base commit, never from the PR's copy.
+#
+# NOT yet bound to the merge gate: this file is the PR's own copy of the workflow (a pull_request run reads its
+# definition from the PR), which ci_aggregate does not validate. Until that is closed, the gate treats generated-file
+# mechanical lines as "needs a person" (see docs/merge-policy.md).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-generated-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  generated:
+    name: sync-generated
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether this head is merge-shaped
+        id: decide
+        run: |
+          set -euo pipefail
+          if [ -n "$(git rev-list --first-parent --merges -n 1 HEAD --not origin/master)" ]; then run=true; else run=false; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Run: $run" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.decide.outputs.run == 'true'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        if: steps.decide.outputs.run == 'true'
+        with:
+          version: 9.15.4
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        if: steps.decide.outputs.run == 'true'
+        with:
+          node-version: 24
+
+      - name: Restore materialized dependencies and shared builds
+        if: steps.decide.outputs.run == 'true'
+        uses: ./.github/actions/setup-ci-dependencies
+
+      - name: Regenerate and compare
+        if: steps.decide.outputs.run == 'true'
+        run: node trusted/.github/scripts/upstream-sync/cli.mjs verify-generated --master origin/master

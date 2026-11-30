@@ -16,7 +16,7 @@ name: Auto Approve Job
 #   trusted default-branch checkout with git pinned (no system/global config, no hooks, gitattributes read from fork
 #   master, never from the PR). No PR code is checked out or run, nothing PR-supplied is trusted (not the branch
 #   name, not any ref but the fetched ones). Only a strictly validated result crosses to the gate: state, head sha,
-#   `sha256:<hex>` digest, empty flag (scripts/sync_gate.py). Any failure there yields `unavailable`, which the gate
+#   `sha256:<hex>` digest, empty flag, mechanical_ok flag and its fixed reason code (scripts/sync_gate.py). Any failure there yields `unavailable`, which the gate
 #   reads as "no sync approval possible"; ordinary PRs are judged exactly as before.
 # - gate: privileged. Installs pinned PyYAML in an isolated runner venv BEFORE credential loading, assumes
 #   the AWS role, reads the App private key from SSM (fixed name), mints a token scoped to this repository

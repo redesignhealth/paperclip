@@ -137,5 +137,16 @@ class FetchFilesTests(unittest.TestCase):
         self.assertEqual(len(pf.fetch_changed_files(gh, 7, 10)), 10)
 
 
+class SyncGeneratedWorkflowTests(unittest.TestCase):
+    """TECH-11383: the sync-generated workflow counts toward ci-aggregate for every PR (always reports, skips inside)."""
+
+    def test_the_real_workflow_is_required_for_any_change(self):
+        wf = Path(__file__).resolve().parents[2] / "workflows"
+        path = ".github/workflows/sync-generated.yml"
+        for files in (["README.md"], ["src/a.ts"], []):
+            with self.subTest(files=files):
+                self.assertIn(path, pf.required_workflows(wf, files, len(files)))
+
+
 if __name__ == "__main__":
     unittest.main()
