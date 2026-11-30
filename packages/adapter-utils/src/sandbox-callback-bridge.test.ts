@@ -1037,7 +1037,24 @@ describe("sandbox callback bridge", () => {
     await mkdir(remoteWorkspaceDir, { recursive: true });
     await writeFile(path.join(localWorkspaceDir, "README.md"), "bridge response lock test\n", "utf8");
 
-    const runner = createExecRunner();
+    // Count in-flight remote execs, so the test can wait for the late handler's
+    // response write to finish instead of sleeping a fixed time (a slow CI exec
+    // outlived the fixed sleep and was still holding its write lock).
+    const execRunner = createExecRunner();
+    let execsInFlight = 0;
+    let lastExecActivityAt = Date.now();
+    const runner = {
+      execute: async (input: Parameters<typeof execRunner.execute>[0]) => {
+        execsInFlight += 1;
+        lastExecActivityAt = Date.now();
+        try {
+          return await execRunner.execute(input);
+        } finally {
+          execsInFlight -= 1;
+          lastExecActivityAt = Date.now();
+        }
+      },
+    };
     const bridgeAsset = await createSandboxCallbackBridgeAsset();
     cleanupFns.push(bridgeAsset.cleanup);
     const prepared = await prepareCommandManagedRuntime(queueRuntimeInput(runner, remoteWorkspaceDir, localWorkspaceDir, bridgeAsset));
@@ -1046,6 +1063,7 @@ describe("sandbox callback bridge", () => {
     const directories = sandboxCallbackBridgeDirectories(queueDir);
     const bridgeToken = createSandboxCallbackBridgeToken();
     const seenRequestIds: string[] = [];
+    let handlerFinished = false;
 
     const worker = await startSandboxCallbackBridgeWorker({
       client: createCommandManagedSandboxCallbackBridgeQueueClient({
@@ -1058,6 +1076,7 @@ describe("sandbox callback bridge", () => {
       handleRequest: async (request) => {
         seenRequestIds.push(request.id);
         await new Promise((resolve) => setTimeout(resolve, 250));
+        handlerFinished = true;
         return {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -1100,7 +1119,19 @@ describe("sandbox callback bridge", () => {
       error: "Bridge worker stopped before request could be handled.",
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    // Wait until the late handler has returned and its finalize exec (if any) has
+    // finished, with a quiet window so a finalize that starts just after the
+    // handler returns is still seen. Bounded, so a real hang still fails.
+    const QUIET_MS = 200;
+    const deadline = Date.now() + 15_000;
+    while (
+      Date.now() < deadline &&
+      !(handlerFinished && execsInFlight === 0 && Date.now() - lastExecActivityAt >= QUIET_MS)
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(handlerFinished).toBe(true);
+    expect(execsInFlight).toBe(0);
 
     await expect(readdir(directories.responsesDir)).resolves.toEqual([]);
     await expect(

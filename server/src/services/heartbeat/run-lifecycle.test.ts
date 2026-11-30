@@ -9,6 +9,8 @@ import { getHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js
 import { createHeartbeatRunState } from "./run-state.js";
 import { createHeartbeatRunPreparation } from "./run-preparation.js";
 import { createHeartbeatLifecycle, persistHeartbeatRunProcessMetadata, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
+import { logger } from "../../middleware/logger.js";
+import { markRunPhase } from "./run-phase-timings.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
@@ -144,6 +146,62 @@ describe.skipIf(!support.supported)("heartbeat lifecycle database wiring", () =>
     expect(deps.emitTerminalAgentTaskRun).toHaveBeenCalledTimes(1);
     expect(deps.emitTerminalAgentTaskRun).toHaveBeenCalledWith(winner.run, "running", undefined);
     expect(vi.mocked(publishLiveEvent).mock.calls.filter(([event]) => event.type === "heartbeat.run.status")).toHaveLength(1);
+  });
+
+  it.each([
+    { kind: "local" as const, expectPod: false },
+    { kind: "sandbox" as const, expectPod: true },
+  ])("logs one phase-timings line when a $kind run is finalized", async ({ kind, expectPod }) => {
+    const now = Date.now();
+    const marks = kind === "local" ? { environmentKind: "local" as const } : {
+      environmentKind: "sandbox" as const, podRequestedAtMs: now - 5_000, podReadyAtMs: now - 3_000,
+      agentStartedAtMs: now - 2_000, agentExitedAtMs: now - 500,
+    };
+    const created = new Date(Date.now() - 20_000);
+    const { run, agent } = await fixture({ createdAt: created, startedAt: new Date(Date.now() - 9_000),
+      contextSnapshot: { wakeReason: "issue_assigned" }, processStartedAt: new Date(Date.now() - 2_000) });
+    markRunPhase(run.id, { adapterType: "codex_local", ...marks });
+    const info = vi.spyOn(logger, "info");
+    try {
+      const lifecycle = createHeartbeatLifecycle(db, callbacks(db));
+      await lifecycle.setRunStatusIfRunning(run.id, "succeeded", { finishedAt: new Date() });
+      // A second write is not a transition and must not log again.
+      await lifecycle.setRunStatusIfRunning(run.id, "failed", { finishedAt: new Date() });
+      const lines = info.mock.calls.filter(([, message]) => message === "heartbeat run phase timings");
+      expect(lines).toHaveLength(1);
+      const fields = lines[0][0] as Record<string, unknown>;
+      expect(fields).toMatchObject({ runId: run.id, companyId: run.companyId, agentId: agent.id, adapterType: "codex_local",
+        environmentKind: marks.environmentKind, wakeReason: "issue_assigned", status: "succeeded" });
+      expect(fields.queueWaitMs).toBeGreaterThanOrEqual(10_000);
+      expect(typeof fields.totalMs).toBe("number");
+      expect(typeof fields.setupMs).toBe("number");
+      if (expectPod) {
+        expect(fields.podStartMs).toBe(2_000);
+        expect(fields.inPodSetupMs).toBe(1_000);
+        expect(fields.wrapUpMs).toBeGreaterThanOrEqual(500);
+      } else {
+        expect(fields.podStartMs).toBeNull();
+        expect(fields.inPodSetupMs).toBeNull();
+        expect(fields.wrapUpMs).toBeNull();
+      }
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("still logs kind and pod wait when a run fails during pod provisioning", async () => {
+    const { run } = await fixture({ createdAt: new Date(Date.now() - 20_000), startedAt: new Date(Date.now() - 9_000) });
+    markRunPhase(run.id, { adapterType: "paperclip_runner", environmentKind: "sandbox", podRequestedAtMs: Date.now() - 6_000 });
+    const info = vi.spyOn(logger, "info");
+    try {
+      await createHeartbeatLifecycle(db, callbacks(db)).setRunStatusIfRunning(run.id, "failed", { finishedAt: new Date() });
+      const lines = info.mock.calls.filter(([, message]) => message === "heartbeat run phase timings");
+      expect(lines).toHaveLength(1);
+      expect(lines[0][0]).toMatchObject({ environmentKind: "sandbox", status: "failed", podStartMs: null, inPodSetupMs: null, agentMs: null });
+      expect((lines[0][0] as { podWaitMs: number }).podWaitMs).toBeGreaterThanOrEqual(5_900);
+    } finally {
+      info.mockRestore();
+    }
   });
 
   it("rechecks native ownership atomically before a terminal write", async () => {

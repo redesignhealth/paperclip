@@ -66,6 +66,11 @@ export async function runUsedConversationAdapter(db: Db, run: typeof heartbeatRu
  * Missing evidence retains the hold; the current agent is never a fallback.
  */
 export function conversationRecoveryActionPredicate() {
+  // The trailing `offset 0` is deliberate: it keeps Postgres from flattening this
+  // EXISTS into a semi-join (which scanned every heartbeat_runs row of the tenant
+  // and evaluated the non-leakproof jsonb quals on each, because the row-level
+  // security policy forbids using them as index conditions). As a correlated
+  // SubPlan it runs once per recovery action as a primary-key probe instead.
   return and(
     eq(issueRecoveryActions.cause, "legacy_execution_requires_reconciliation"),
     sql`exists (
@@ -87,6 +92,7 @@ export function conversationRecoveryActionPredicate() {
           inArray(heartbeatRuns.errorCode, ["process_lost", "server_shutdown_interrupted", "execution_reconciliation_required"]),
           and(eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson}->'executionCancellation'->>'state' = 'acknowledged'`),
         )}
+      offset 0
     )`,
   );
 }

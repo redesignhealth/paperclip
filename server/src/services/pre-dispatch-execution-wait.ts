@@ -57,7 +57,15 @@ export function preDispatchExecutionWaitRecoveryActionPredicate() {
     AND coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') <> ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
     AND EXISTS (SELECT 1 FROM ${heartbeatRuns}
       WHERE ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
-        AND ${heartbeatRuns.id} = ${canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)}
+        AND ${heartbeatRuns.id} = ${canonicalExecutionUuid(sql`case when ${issueRecoveryActions.evidence}->>'runId' is not null
+          then ${issueRecoveryActions.evidence}->>'runId' else ${issueRecoveryActions.evidence}->>'sourceRunId' end`)}
         AND ${issueRecoveryActions.sourceIssueId} = ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`)}
-        AND ${preDispatchExecutionWaitPredicate()}))`;
+        AND ${preDispatchExecutionWaitPredicate()}
+      -- (The run id above is a CASE, not coalesce(): coalesce is not leakproof, which
+      -- would stop the planner using the primary key as an index condition.)
+      -- Keeps Postgres from rewriting this EXISTS into a hashed ANY subplan, which
+      -- scans and hashes every heartbeat_runs row of the tenant (the jsonb quals are
+      -- not leakproof, so row-level security forbids index conditions on them)
+      -- instead of probing the run by primary key once per recovery action.
+      OFFSET 0))`;
 }

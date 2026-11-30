@@ -75,6 +75,7 @@ import {
 } from "./heartbeat/recovery.js";
 import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
+  WORKSPACE_BUSY_ERROR_CODE,
   isWorkspaceBusyDeferral,
   createHeartbeatRetries,
 } from "./heartbeat/retries.js";
@@ -84,6 +85,7 @@ export {
   WORKSPACE_BUSY_ERROR_CODE,
   WORKSPACE_BUSY_RETRY_BASE_DELAY_MS,
   WORKSPACE_BUSY_RETRY_JITTER_MS,
+  WORKSPACE_BUSY_RETRY_MAX_DELAY_MS,
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   type SharedWorkspaceHolder,
   WorkspaceBusyDeferral,
@@ -272,7 +274,7 @@ import {
   assertManagedAiProjectAuth,
 } from "./ai-connection-runtime.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
-import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
+import { aiConnectionRouterService, AiConnectionPoolExhausted, AI_CONNECTION_POOL_EXHAUSTED_ERROR_CODE, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
 import {
   getExecutionBlocker,
 } from "./execution-blocker.js";
@@ -482,6 +484,7 @@ import {
   extractWakeCommentIds,
   deriveCommentId,
   isResolvedInteractionContinuationWakeContext,
+  AI_CONNECTION_BUSY_RETRY_REASON,
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
@@ -980,10 +983,12 @@ export function heartbeatService(
     findExecutionWorkspaceHolder,
     finalizeAiConnectionBusyDeferral,
     finalizeWorkspaceBusyDeferral,
+    wakeWorkspaceBusyRetries,
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
     scheduleBoundedRetry,
   } = createHeartbeatRetries(db, {
+    startNextQueuedRunForAgent,
     hasCaseHandoffForRun: async (run) => Boolean(await pendingCaseHandoffForRun(db, run.id, run.companyId)),
     appendRunEvent,
     escalatePlanApprovalResumeFailureNeedsAttention,
@@ -1549,6 +1554,15 @@ export function heartbeatService(
     resolveWorkspaceForRun,
   } = createHeartbeatWorkspaceResolver(db);
 
+  // Pre-dispatch deferral cancellations. These runs never held a workspace.
+  function isNonHolderDeferralErrorCode(errorCode: string | null | undefined) {
+    return (
+      errorCode === WORKSPACE_BUSY_ERROR_CODE ||
+      errorCode === AI_CONNECTION_BUSY_RETRY_REASON ||
+      errorCode === AI_CONNECTION_POOL_EXHAUSTED_ERROR_CODE
+    );
+  }
+
   // Emits agent.task_run for a run write that just reached a terminal
   // status, unless the write only re-set a status the run already had (a
   // status-preserving patch, such as a livenessReason update on a run that
@@ -1564,6 +1578,16 @@ export function heartbeatService(
     if (!isHeartbeatRunTerminalStatus(updated.status)) return;
     if (previousStatus === updated.status) return;
     clearHeartbeatRunRuntimeStatus(updated.id);
+    // A run that was running has freed any shared workspace it held: wake
+    // parked workspace-busy retries in the company instead of letting them
+    // wait out their timer. Deferral cancellations never held a workspace, and
+    // waking on them would make parked retries wake each other in a loop.
+    if (
+      previousStatus === "running" &&
+      !isNonHolderDeferralErrorCode(updated.errorCode)
+    ) {
+      void wakeWorkspaceBusyRetries(updated.companyId);
+    }
     void emitAgentTaskRun(db, updated);
     void reportRunFailure(db, updated, failureReport);
   }
