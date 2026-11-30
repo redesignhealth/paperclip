@@ -43,6 +43,7 @@ import {
   SECRETS,
   clearBootProvisionerSnapshot,
   downstreamFetch,
+  nonCatalogCalls,
   installBootProvisionerSnapshot,
 } from "./helpers/comms-board-downstream.js";
 
@@ -317,7 +318,7 @@ describeEmbeddedPostgres("comms-board provisioner bootstrap regressions (TECH-72
 
     // Zero unintended fetch adoption: every request went to a frozen endpoint, so the attacker host
     // received nothing (downstreamFetch also throws on any URL but the two frozen ones).
-    const urls = fetchMock.mock.calls.map(([url]) => url);
+    const urls = nonCatalogCalls(fetchMock).map(([url]) => url as string);
     const boardUrls = urls.filter((u) => u === BOARD_URL);
     const mintUrls = urls.filter((u) => u === `${OWNERSHIP_URL}/agents`);
     expect(boardUrls.length).toBeGreaterThan(0);
@@ -332,7 +333,7 @@ describeEmbeddedPostgres("comms-board provisioner bootstrap regressions (TECH-72
       if (authorization === undefined) continue;
       expect(authorization).not.toContain(LATE_ADMIN_TOKEN);
       expect(authorization).not.toContain(LATE_OWNERSHIP_TOKEN);
-      if (url === `${OWNERSHIP_URL}/agents`) expect(authorization).toBe(`Bearer ${OWNERSHIP_TOKEN}`);
+      if (url === `${OWNERSHIP_URL}/agents` || String(url).startsWith(`${OWNERSHIP_URL}/catalog/`)) expect(authorization).toBe(`Bearer ${OWNERSHIP_TOKEN}`);
       else boardBearers.push(authorization);
     }
     expect(boardBearers).toContain(`Bearer ${BOARD_ADMIN_TOKEN}`);

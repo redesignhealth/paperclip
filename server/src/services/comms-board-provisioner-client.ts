@@ -1030,20 +1030,9 @@ export type ArchiveCatalogAgentOutcome =
 const CATALOG_AGENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CATALOG_ARCHIVE_REASON = "Paperclip agent terminated";
 
-/**
- * Resolves the catalog agent linked to the Paperclip agent id (`GET /catalog/agents?binding_type=paperclip_agent&external_id=`,
- * needs `ownership:read`; the link is unique per Paperclip agent, so reissued comms subs do not matter), then archives it (`POST /catalog/agents/{id}/archive`, needs `catalog:write:paperclip` on the
- * same ownership token). The reply must link exactly this agent on platform paperclip. 404 means
- * the catalog switch is off; 403 means the token lacks a scope. Both are not_applicable, never retried here. Only the
- * agent id and status of a reply are read; no body or token is returned.
- */
-export async function archiveCatalogAgentForPaperclipAgent(
-  config: CommsBoardProvisionerConfig,
-  request: { agentId: string },
-  fetchImpl: FetchLike = tailnetAwareFetch,
-  timeoutMs: number = COMMS_BOARD_REQUEST_TIMEOUT_MS,
-): Promise<ArchiveCatalogAgentOutcome> {
-  if (!CATALOG_AGENT_ID_PATTERN.test(request.agentId)) return { outcome: "not_applicable", reason: "invalid_subject" };
+type CatalogFailure = Exclude<ArchiveCatalogAgentOutcome, { outcome: "archived" | "already" }>;
+
+function catalogClient(config: CommsBoardProvisionerConfig, fetchImpl: FetchLike, timeoutMs: number) {
   const call = async (path: string, init: RequestInit): Promise<{ status: number; body: unknown } | null> => {
     try {
       const response = await fetchImpl(`${config.ownershipApiUrl}${path}`, {
@@ -1058,44 +1047,119 @@ export async function archiveCatalogAgentForPaperclipAgent(
       return null;
     }
   };
-  const refused = (status: number): ArchiveCatalogAgentOutcome | null =>
+  const refused = (status: number): CatalogFailure | null =>
     status === 404 ? { outcome: "not_applicable", reason: "catalog_off" }
       : status === 401 || status === 403 ? { outcome: "not_applicable", reason: "catalog_rejected" }
       : status === 422 ? { outcome: "not_applicable", reason: "catalog_refused" }
       : status !== 200 ? { outcome: "failed", reason: "registry_failed" }
       : null;
+  return { call, refused };
+}
 
-  const lookup = await call(
-    `/catalog/agents?binding_type=paperclip_agent&external_id=${encodeURIComponent(request.agentId)}`,
+/** Looks up the one catalog agent linked to this Paperclip agent id and checks it is a paperclip-platform agent that links it. */
+async function findCatalogAgentForPaperclipAgent(
+  client: ReturnType<typeof catalogClient>,
+  paperclipAgentId: string,
+): Promise<CatalogFailure | { agentId: string; status: string; bindings: Record<string, unknown> }> {
+  const lookup = await client.call(
+    `/catalog/agents?binding_type=paperclip_agent&external_id=${encodeURIComponent(paperclipAgentId)}`,
     { method: "GET" },
   );
   if (!lookup) return { outcome: "failed", reason: "registry_failed" };
-  const lookupRefusal = refused(lookup.status);
+  const lookupRefusal = client.refused(lookup.status);
   if (lookupRefusal) return lookupRefusal;
   const data = (lookup.body as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) return { outcome: "failed", reason: "registry_failed" };
   if (data.length === 0) return { outcome: "not_applicable", reason: "catalog_agent_unknown" };
   if (data.length > 1) return { outcome: "failed", reason: "catalog_ambiguous" };
   const { agent_id: agentId, status, platform, bindings } = (data[0] ?? {}) as Record<string, unknown>;
-  const paperclipLinks = (bindings as Record<string, unknown> | null | undefined)?.paperclip_agent;
+  const bindingMap = (bindings ?? {}) as Record<string, unknown>;
+  const paperclipLinks = bindingMap.paperclip_agent;
   const linksThisAgent = Array.isArray(paperclipLinks) && paperclipLinks.some(
-    (link) => ((link ?? {}) as Record<string, unknown>).external_id === request.agentId,
+    (link) => ((link ?? {}) as Record<string, unknown>).external_id === paperclipAgentId,
   );
   if (platform !== "paperclip" || !linksThisAgent) return { outcome: "failed", reason: "catalog_mismatch" };
   if (typeof agentId !== "string" || !CATALOG_AGENT_ID_PATTERN.test(agentId) || typeof status !== "string") {
     return { outcome: "failed", reason: "registry_failed" };
   }
+  return { agentId, status, bindings: bindingMap };
+}
+
+/**
+ * Resolves the catalog agent linked to the Paperclip agent id (`GET /catalog/agents?binding_type=paperclip_agent&external_id=`,
+ * needs `ownership:read`; the link is unique per Paperclip agent, so reissued comms subs do not matter), then archives it (`POST /catalog/agents/{id}/archive`, needs `catalog:write:paperclip` on the
+ * same ownership token). The reply must link exactly this agent on platform paperclip. 404 means
+ * the catalog switch is off; 403 means the token lacks a scope. Both are not_applicable, never retried here. Only the
+ * agent id and status of a reply are read; no body or token is returned.
+ */
+export async function archiveCatalogAgentForPaperclipAgent(
+  config: CommsBoardProvisionerConfig,
+  request: { agentId: string },
+  fetchImpl: FetchLike = tailnetAwareFetch,
+  timeoutMs: number = COMMS_BOARD_REQUEST_TIMEOUT_MS,
+): Promise<ArchiveCatalogAgentOutcome> {
+  if (!CATALOG_AGENT_ID_PATTERN.test(request.agentId)) return { outcome: "not_applicable", reason: "invalid_subject" };
+  const client = catalogClient(config, fetchImpl, timeoutMs);
+  const found = await findCatalogAgentForPaperclipAgent(client, request.agentId);
+  if ("outcome" in found) return found;
+  const { agentId, status } = found;
   if (status === "archived") return { outcome: "already" };
 
-  const archived = await call(`/catalog/agents/${agentId}/archive`, {
+  const archived = await client.call(`/catalog/agents/${agentId}/archive`, {
     method: "POST",
     body: JSON.stringify({ reason: CATALOG_ARCHIVE_REASON }),
   });
   if (!archived) return { outcome: "failed", reason: "registry_failed" };
-  const archiveRefusal = refused(archived.status);
+  const archiveRefusal = client.refused(archived.status);
   if (archiveRefusal) return archiveRefusal;
   const reply = (archived.body ?? {}) as Record<string, unknown>;
   return reply.agent_id === agentId && reply.status === "archived"
     ? { outcome: "archived" }
     : { outcome: "failed", reason: "registry_failed" };
+}
+
+// ---------------------------------------------------------------------------
+// Agent catalog comms_sub sync (registration)
+// ---------------------------------------------------------------------------
+
+export type SyncCatalogCommsSubOutcome =
+  | { outcome: "synced" | "already" }
+  | Extract<CatalogFailure, { outcome: "not_applicable" }>
+  | { outcome: "failed"; reason: "registry_failed" | "catalog_ambiguous" | "catalog_mismatch" | "catalog_conflict" | "catalog_write_refused" };
+
+/**
+ * Points the catalog agent's active `comms_sub` binding at the agent's current board sub
+ * (`PUT /catalog/agents/{id}/bindings/comms_sub`, needs `catalog:write:paperclip` on the ownership token). The registry
+ * answers 200 for a swap, an add and a no-op, so this is safe to repeat. 409 means another agent holds the sub.
+ */
+export async function syncCatalogCommsSubForPaperclipAgent(
+  config: CommsBoardProvisionerConfig,
+  request: { agentId: string; boardSub: string },
+  fetchImpl: FetchLike = tailnetAwareFetch,
+  timeoutMs: number = COMMS_BOARD_REQUEST_TIMEOUT_MS,
+): Promise<SyncCatalogCommsSubOutcome> {
+  if (!CATALOG_AGENT_ID_PATTERN.test(request.agentId) || request.boardSub.trim().length === 0) {
+    return { outcome: "not_applicable", reason: "invalid_subject" };
+  }
+  const client = catalogClient(config, fetchImpl, timeoutMs);
+  const found = await findCatalogAgentForPaperclipAgent(client, request.agentId);
+  if ("outcome" in found) return found;
+  const commsLinks = found.bindings.comms_sub;
+  const wasCurrent = Array.isArray(commsLinks) && commsLinks.some(
+    (link) => ((link ?? {}) as Record<string, unknown>).external_id === request.boardSub,
+  );
+
+  const put = await client.call(`/catalog/agents/${found.agentId}/bindings/comms_sub`, {
+    method: "PUT",
+    body: JSON.stringify({ external_id: request.boardSub }),
+  });
+  if (!put) return { outcome: "failed", reason: "registry_failed" };
+  if (put.status === 409) return { outcome: "failed", reason: "catalog_conflict" };
+  // 422 here means the registry rejected our own value (blank or unknown type): a bug, not a skip.
+  if (put.status === 422) return { outcome: "failed", reason: "registry_failed" };
+  // The lookup already worked, so a 404/401/403 here is a config fault (route missing or scope not minted), not a skip.
+  if (put.status === 404 || put.status === 401 || put.status === 403) return { outcome: "failed", reason: "catalog_write_refused" };
+  const refusal = client.refused(put.status);
+  if (refusal) return refusal;
+  return { outcome: wasCurrent ? "already" : "synced" };
 }

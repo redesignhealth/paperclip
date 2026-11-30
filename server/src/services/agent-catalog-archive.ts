@@ -1,6 +1,7 @@
 import { logger } from "../middleware/logger.js";
 import {
   archiveCatalogAgentForPaperclipAgent,
+  syncCatalogCommsSubForPaperclipAgent,
   resolveCommsBoardProvisionerConfig,
   type FetchLike,
 } from "./comms-board-provisioner-client.js";
@@ -26,5 +27,34 @@ export async function archiveCatalogAgentOnTerminate(
     }
   } catch (err) {
     logger.warn({ agentId: agent.id, errorClass: err instanceof Error ? err.constructor.name : typeof err }, "catalog archive on terminate failed");
+  }
+}
+
+/**
+ * Best effort, after a comms identity is registered and its credential stored: points the catalog agent's `comms_sub`
+ * at the agent's current board sub. Idempotent (the registry treats a repeat as a no-op) and never throws; the caller
+ * must not await it inside a transaction. Needs `catalog:write:paperclip` on the ownership token.
+ */
+export async function syncCatalogCommsSub(
+  agent: { id: string; boardSub: string | null | undefined },
+  options: { env?: NodeJS.ProcessEnv; fetchImpl?: FetchLike } = {},
+): Promise<void> {
+  try {
+    if (!agent.boardSub) return;
+    const resolved = resolveCommsBoardProvisionerConfig(options.env);
+    if (!resolved.ok) return;
+    const result = await syncCatalogCommsSubForPaperclipAgent(
+      resolved.config,
+      { agentId: agent.id, boardSub: agent.boardSub },
+      options.fetchImpl,
+    );
+    const reason = "reason" in result ? result.reason : undefined;
+    if (result.outcome === "failed") {
+      logger.warn({ agentId: agent.id, outcome: result.outcome, reason }, "catalog comms_sub sync did not complete");
+    } else if (result.outcome === "not_applicable") {
+      logger.info({ agentId: agent.id, outcome: result.outcome, reason }, "catalog comms_sub sync skipped");
+    }
+  } catch (err) {
+    logger.warn({ agentId: agent.id, errorClass: err instanceof Error ? err.constructor.name : typeof err }, "catalog comms_sub sync failed");
   }
 }
