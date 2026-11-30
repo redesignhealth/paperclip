@@ -1025,25 +1025,25 @@ export type ArchiveCatalogAgentOutcome =
       outcome: "not_applicable";
       reason: "invalid_subject" | "catalog_off" | "catalog_agent_unknown" | "catalog_rejected" | "catalog_refused";
     }
-  | { outcome: "failed"; reason: "registry_failed" | "catalog_ambiguous" };
+  | { outcome: "failed"; reason: "registry_failed" | "catalog_ambiguous" | "catalog_mismatch" };
 
 const CATALOG_AGENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CATALOG_ARCHIVE_REASON = "Paperclip agent terminated";
 
 /**
- * Resolves the catalog agent bound to the entry's CURRENT comms sub (`GET /catalog/agents?binding_type=comms_sub&external_id=`,
- * needs `ownership:read`), then archives it (`POST /catalog/agents/{id}/archive`, needs `catalog:write:paperclip` on the
- * same ownership token). A reissued generation is a different sub, so only the sub passed in is ever archived. 404 means
+ * Resolves the catalog agent linked to the Paperclip agent id (`GET /catalog/agents?binding_type=paperclip_agent&external_id=`,
+ * needs `ownership:read`; the link is unique per Paperclip agent, so reissued comms subs do not matter), then archives it (`POST /catalog/agents/{id}/archive`, needs `catalog:write:paperclip` on the
+ * same ownership token). The reply must link exactly this agent on platform paperclip. 404 means
  * the catalog switch is off; 403 means the token lacks a scope. Both are not_applicable, never retried here. Only the
  * agent id and status of a reply are read; no body or token is returned.
  */
-export async function archiveCatalogAgentForSub(
+export async function archiveCatalogAgentForPaperclipAgent(
   config: CommsBoardProvisionerConfig,
-  request: { baseSub: string },
+  request: { agentId: string },
   fetchImpl: FetchLike = tailnetAwareFetch,
   timeoutMs: number = COMMS_BOARD_REQUEST_TIMEOUT_MS,
 ): Promise<ArchiveCatalogAgentOutcome> {
-  if (!BASE_SUB_PATTERN.test(request.baseSub)) return { outcome: "not_applicable", reason: "invalid_subject" };
+  if (!CATALOG_AGENT_ID_PATTERN.test(request.agentId)) return { outcome: "not_applicable", reason: "invalid_subject" };
   const call = async (path: string, init: RequestInit): Promise<{ status: number; body: unknown } | null> => {
     try {
       const response = await fetchImpl(`${config.ownershipApiUrl}${path}`, {
@@ -1066,7 +1066,7 @@ export async function archiveCatalogAgentForSub(
       : null;
 
   const lookup = await call(
-    `/catalog/agents?binding_type=comms_sub&external_id=${encodeURIComponent(request.baseSub)}`,
+    `/catalog/agents?binding_type=paperclip_agent&external_id=${encodeURIComponent(request.agentId)}`,
     { method: "GET" },
   );
   if (!lookup) return { outcome: "failed", reason: "registry_failed" };
@@ -1076,7 +1076,12 @@ export async function archiveCatalogAgentForSub(
   if (!Array.isArray(data)) return { outcome: "failed", reason: "registry_failed" };
   if (data.length === 0) return { outcome: "not_applicable", reason: "catalog_agent_unknown" };
   if (data.length > 1) return { outcome: "failed", reason: "catalog_ambiguous" };
-  const { agent_id: agentId, status } = (data[0] ?? {}) as Record<string, unknown>;
+  const { agent_id: agentId, status, platform, links } = (data[0] ?? {}) as Record<string, unknown>;
+  const linksThisAgent = Array.isArray(links) && links.some((link) => {
+    const l = (link ?? {}) as Record<string, unknown>;
+    return l.binding_type === "paperclip_agent" && l.external_id === request.agentId;
+  });
+  if (platform !== "paperclip" || !linksThisAgent) return { outcome: "failed", reason: "catalog_mismatch" };
   if (typeof agentId !== "string" || !CATALOG_AGENT_ID_PATTERN.test(agentId) || typeof status !== "string") {
     return { outcome: "failed", reason: "registry_failed" };
   }

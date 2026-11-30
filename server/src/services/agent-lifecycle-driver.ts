@@ -16,9 +16,7 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
       await heartbeat.resumeQueuedRunsForAgent(agent.companyId, agent.id);
     },
     async onTerminated(agent) {
-      // The metadata is read before returning, so a purge that follows cannot erase it. The HTTP call is not awaited.
-      const [row] = await db.select({ id: agents.id, metadata: agents.metadata }).from(agents).where(eq(agents.id, agent.id));
-      if (row) void archiveCatalogAgentOnTerminate(row);
+      void archiveCatalogAgentOnTerminate(agent);
     },
     async requiredPluginIds(agent) {
       if (agent.lifecycleRequiredPluginIds !== null) return agent.lifecycleRequiredPluginIds;
