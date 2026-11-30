@@ -73,7 +73,6 @@ import {
   isProcessAlive,
   createHeartbeatRecovery,
 } from "./heartbeat/recovery.js";
-import { AI_CONNECTION_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
   WORKSPACE_BUSY_ERROR_CODE,
@@ -275,7 +274,7 @@ import {
   assertManagedAiProjectAuth,
 } from "./ai-connection-runtime.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
-import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
+import { aiConnectionRouterService, AiConnectionPoolExhausted, AI_CONNECTION_POOL_EXHAUSTED_ERROR_CODE, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
 import {
   getExecutionBlocker,
 } from "./execution-blocker.js";
@@ -485,6 +484,7 @@ import {
   extractWakeCommentIds,
   deriveCommentId,
   isResolvedInteractionContinuationWakeContext,
+  AI_CONNECTION_BUSY_RETRY_REASON,
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
@@ -1554,6 +1554,15 @@ export function heartbeatService(
     resolveWorkspaceForRun,
   } = createHeartbeatWorkspaceResolver(db);
 
+  // Pre-dispatch deferral cancellations. These runs never held a workspace.
+  function isNonHolderDeferralErrorCode(errorCode: string | null | undefined) {
+    return (
+      errorCode === WORKSPACE_BUSY_ERROR_CODE ||
+      errorCode === AI_CONNECTION_BUSY_RETRY_REASON ||
+      errorCode === AI_CONNECTION_POOL_EXHAUSTED_ERROR_CODE
+    );
+  }
+
   // Emits agent.task_run for a run write that just reached a terminal
   // status, unless the write only re-set a status the run already had (a
   // status-preserving patch, such as a livenessReason update on a run that
@@ -1561,15 +1570,6 @@ export function heartbeatService(
   // emits. The emission runs in the background: it never blocks the
   // caller's remaining lifecycle work, because emitAgentTaskRun never
   // throws (it logs and swallows its own failures).
-  // Pre-dispatch deferral cancellations. These runs never held a workspace.
-  function isNonHolderDeferralErrorCode(errorCode: string | null | undefined) {
-    return (
-      errorCode === WORKSPACE_BUSY_ERROR_CODE ||
-      errorCode === AI_CONNECTION_BUSY_RETRY_REASON ||
-      errorCode === "ai_connection_pool_exhausted"
-    );
-  }
-
   function emitTerminalAgentTaskRun(
     updated: typeof heartbeatRuns.$inferSelect,
     previousStatus: string | null,

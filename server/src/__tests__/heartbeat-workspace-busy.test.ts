@@ -213,6 +213,8 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     while (Date.now() < deadline) {
       const run = await heartbeat.getRun(runId);
       if (run?.status === status) return run;
+      // Stop early on a different terminal outcome instead of polling to the deadline.
+      if (run && ["failed", "cancelled", "timed_out", "succeeded"].includes(run.status)) return run;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     return await heartbeat.getRun(runId);
@@ -1064,7 +1066,7 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
       projectId: fixture.projectId,
       projectWorkspaceId: fixture.projectWorkspaceId,
       issueNumber: 3,
-      identifier: `${(holderIssue.identifier ?? "T-1").split("-")[0]}-3`,
+      identifier: `${(holderIssue.identifier ?? "T-1").slice(0, (holderIssue.identifier ?? "T-1").lastIndexOf("-"))}-3`,
       executionWorkspaceSettings: { sharedWorkspaceConcurrency: "serialize" },
     });
 

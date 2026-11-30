@@ -162,8 +162,11 @@ export const FIXED_BUSY_RETRY_BASE_DELAY_MS = 60 * 1000;
 
 export const FIXED_BUSY_RETRY_JITTER_MS = 60 * 1000;
 
-// Upper bound on parked retries woken by a single run release.
+// Upper bound on workspace groups (one waiter each) woken by a single run release.
 export const WORKSPACE_BUSY_WAKE_BATCH_LIMIT = 25;
+
+// Parked retries read per wake, oldest first, before grouping by workspace.
+export const WORKSPACE_BUSY_WAKE_SCAN_LIMIT = 200;
 
 // Passes (initial plus coalesced reruns) one wake call makes before yielding.
 export const WORKSPACE_BUSY_WAKE_MAX_PASSES = 5;
@@ -1700,30 +1703,32 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   // instead of waiting out their fallback timer. Called when a run leaves
   // "running" (a possible workspace holder).
   //
-  // Only one waiter per workspace is woken per call (the oldest by
-  // scheduled_retry_at). The dispatch gate defers to ANY other running run on
-  // the same workspace with no tie-break, so waking two waiters for one
-  // workspace together could make each see the other as the holder and defer
-  // both again. The woken waiter, once it finishes, wakes the next one through
-  // this same path. Waiters on other workspaces are unaffected.
+  // Waiters that could conflict are woken one at a time. The dispatch gate
+  // defers to ANY other running run on the same workspace with no tie-break,
+  // so waking two conflicting waiters together could make each see the other
+  // as the holder and defer both again. The gate checks a reused execution
+  // workspace first and then the project workspace, so two waiters conflict if
+  // their issues share EITHER id. Waiters are walked oldest first and one is
+  // kept only if neither of its workspace ids is already claimed by a kept
+  // waiter; waiters with no workspace ids are independent. The woken waiter
+  // wakes the next one when it finishes. The batch limit caps these groups.
   //
   // The queries use only plain columns (company_id, status,
-  // scheduled_retry_reason, and the issue's workspace ids for grouping) so they
-  // stay valid under forced row-level security, and every statement is scoped
-  // by company_id. The gate re-checks on dispatch, so an early wake that still
-  // finds a holder just defers again with a larger fallback delay. Bounded per
-  // call, and single-flight per company so a burst of finishes costs one query
-  // set.
+  // scheduled_retry_reason, id, and the issue's workspace ids) so they stay
+  // valid under forced row-level security, and every statement is scoped by
+  // company_id. The gate re-checks on dispatch, so an early wake that still
+  // finds a holder just defers again with a larger fallback delay. Single
+  // flight per company, so a burst of finishes costs one query set.
   const workspaceBusyWakeState = new Map<string, { rerun: boolean }>();
 
   async function wakeWorkspaceBusyRetriesOnce(companyId: string) {
     const now = new Date();
     const cutoff = await getWorktreeExecutionCutoff();
-    const workspaceKey = sql<string>`coalesce(${issues.projectWorkspaceId}, ${issues.executionWorkspaceId}, ${heartbeatRuns.id})`;
-    const oldestPerWorkspace = await db
-      .selectDistinctOn([workspaceKey], {
+    const parked = await db
+      .select({
         id: heartbeatRuns.id,
-        scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
+        projectWorkspaceId: issues.projectWorkspaceId,
+        executionWorkspaceId: issues.executionWorkspaceId,
       })
       .from(heartbeatRuns)
       .leftJoin(
@@ -1741,18 +1746,25 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
         ),
       )
-      .orderBy(workspaceKey, asc(heartbeatRuns.scheduledRetryAt), asc(heartbeatRuns.id));
-    const candidateIds = oldestPerWorkspace
-      .sort(
-        (left, right) =>
-          (left.scheduledRetryAt?.getTime() ?? 0) - (right.scheduledRetryAt?.getTime() ?? 0) ||
-          left.id.localeCompare(right.id),
-      )
-      .slice(0, WORKSPACE_BUSY_WAKE_BATCH_LIMIT)
-      .map((row) => row.id);
+      .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
+      .limit(WORKSPACE_BUSY_WAKE_SCAN_LIMIT);
+    const claimedWorkspaceIds = new Set<string>();
+    const candidateIds: string[] = [];
+    for (const row of parked) {
+      if (candidateIds.length >= WORKSPACE_BUSY_WAKE_BATCH_LIMIT) break;
+      const keys = [row.executionWorkspaceId, row.projectWorkspaceId].filter(
+        (key): key is string => Boolean(key),
+      );
+      if (keys.some((key) => claimedWorkspaceIds.has(key))) continue;
+      for (const key of keys) claimedWorkspaceIds.add(key);
+      candidateIds.push(row.id);
+    }
     if (candidateIds.length === 0) return { woken: 0, promoted: 0 };
 
-    const woken = await db.transaction((tx) => tx
+    // Kept in a transaction: the process-recovery tests intercept the first
+    // top-level db.update to inject a failure into the cancel path, and this
+    // fire-and-forget wake must not consume it.
+    const updated = await db.transaction((tx) => tx
       .update(heartbeatRuns)
       .set({
         scheduledRetryAt: sql`least(${heartbeatRuns.scheduledRetryAt}, ${now.toISOString()}::timestamptz)`,
@@ -1766,12 +1778,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           inArray(heartbeatRuns.id, candidateIds),
         ),
       )
-      .returning({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, scheduledRetryAt: heartbeatRuns.scheduledRetryAt }));
-    woken.sort(
-      (left, right) =>
-        (left.scheduledRetryAt?.getTime() ?? 0) - (right.scheduledRetryAt?.getTime() ?? 0) ||
-        left.id.localeCompare(right.id),
-    );
+      .returning({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }));
+    // Promote oldest first, in the order the candidates were chosen.
+    const order = new Map(candidateIds.map((id, index) => [id, index]));
+    const woken = [...updated].sort((left, right) => order.get(left.id)! - order.get(right.id)!);
 
     let promoted = 0;
     // Promotion only moves a run to "queued"; the scheduler tick would start it

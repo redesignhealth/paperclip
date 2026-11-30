@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issues, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, executionWorkspaces, issues, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../errors.js";
@@ -328,10 +328,11 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(deps.applyRunDispatchPostCommitEffects).toHaveBeenCalledWith([expect.objectContaining({ kind: "run_queued", runId: wakeId })]);
   });
 
-  async function parkedWaiter(source: { companyId: string; agent: Agent }, retries: ReturnType<typeof boundRetries>["retries"], input: { workspaceId?: string; parkedAt: Date }) {
+  async function parkedWaiter(source: { companyId: string; agent: Agent }, retries: ReturnType<typeof boundRetries>["retries"], input: { workspaceId?: string; executionWorkspaceId?: string; parkedAt: Date }) {
     const [issue] = await db.insert(issues).values({
       companyId: source.companyId, title: "Waiter", status: "in_progress", assigneeAgentId: source.agent.id,
       ...(input.workspaceId ? { projectWorkspaceId: input.workspaceId } : {}),
+      ...(input.executionWorkspaceId ? { executionWorkspaceId: input.executionWorkspaceId } : {}),
     }).returning();
     const [failed] = await db.insert(heartbeatRuns).values({
       companyId: source.companyId, agentId: source.agent.id, scopeKind: "issue", issueId: issue.id,
@@ -378,6 +379,43 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(published.sort()).toEqual([oldestShared, otherWorkspace, noWorkspace].sort());
   });
 
+  it("treats waiters that share an execution workspace as one group even with different project workspaces", async () => {
+    const { companyId, agent } = await fixture();
+    const { retries, deps } = boundRetries();
+    const projectA = await workspace(companyId), projectB = await workspace(companyId);
+    const [project] = await db.select().from(projects).where(eq(projects.companyId, companyId)).limit(1);
+    const [execution] = await db.insert(executionWorkspaces).values({
+      companyId, projectId: project.id, mode: "shared_workspace", strategyType: "project_primary", name: "Shared",
+      status: "active", cwd: "/tmp/retries-test", providerType: "local_fs", providerRef: "/tmp/retries-test",
+    }).returning();
+    const base = Date.now() + 10 * 60_000;
+    const first = await parkedWaiter({ companyId, agent }, retries, { workspaceId: projectA, executionWorkspaceId: execution.id, parkedAt: new Date(base) });
+    const secondOtherProject = await parkedWaiter({ companyId, agent }, retries, { workspaceId: projectB, executionWorkspaceId: execution.id, parkedAt: new Date(base + 1_000) });
+    const thirdNoProject = await parkedWaiter({ companyId, agent }, retries, { executionWorkspaceId: execution.id, parkedAt: new Date(base + 2_000) });
+    // Shares only the first waiter's project workspace: also the same group.
+    const fourthSharesProject = await parkedWaiter({ companyId, agent }, retries, { workspaceId: projectA, parkedAt: new Date(base + 3_000) });
+
+    await retries.wakeWorkspaceBusyRetries(companyId);
+
+    expect(await deps.getRun(first)).toMatchObject({ status: "queued" });
+    for (const id of [secondOtherProject, thirdNoProject, fourthSharesProject]) {
+      expect(await deps.getRun(id)).toMatchObject({ status: "scheduled_retry" });
+    }
+  });
+
+  it("logs and still finishes when starting a promoted retry fails", async () => {
+    const { companyId, agent } = await fixture();
+    const { retries, deps } = boundRetries();
+    const id = await parkedWaiter({ companyId, agent }, retries, { parkedAt: new Date(Date.now() + 10 * 60_000) });
+    deps.startNextQueuedRunForAgent.mockRejectedValue(new Error("start failed"));
+
+    await expect(retries.wakeWorkspaceBusyRetries(companyId)).resolves.toBeUndefined();
+
+    expect(deps.startNextQueuedRunForAgent).toHaveBeenCalledWith(agent.id);
+    expect(await deps.getRun(id)).toMatchObject({ status: "queued" });
+    expect(deps.applyRunDispatchPostCommitEffects).toHaveBeenCalledTimes(1);
+  });
+
   it("caps one wake at the batch limit", async () => {
     const { companyId, agent } = await fixture();
     const { retries, deps } = boundRetries();
@@ -402,10 +440,12 @@ describePostgres("heartbeat retry module database wiring", () => {
     const { retries, deps } = boundRetries();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    deps.getWorktreeExecutionCutoff.mockImplementation(async () => { await gate; return null; });
+    let firstPassEntered!: () => void;
+    const entered = new Promise<void>((resolve) => { firstPassEntered = resolve; });
+    deps.getWorktreeExecutionCutoff.mockImplementation(async () => { firstPassEntered(); await gate; return null; });
 
     const wakes = [retries.wakeWorkspaceBusyRetries(companyId), retries.wakeWorkspaceBusyRetries(companyId), retries.wakeWorkspaceBusyRetries(companyId)];
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await entered;
     expect(deps.getWorktreeExecutionCutoff).toHaveBeenCalledTimes(1);
     release();
     await Promise.all(wakes);
