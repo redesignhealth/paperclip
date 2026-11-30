@@ -93,7 +93,8 @@ the machine gate is live.
   (`.github/rulesets/`, bound to the gate App id 5166579); make `sync-scan` also publish for ordinary PRs (a required check
   that never appears blocks every non-sync PR), for example a `success` "not a sync PR" run; make a missing check for a sync
   head (fetch failure) hold the PR rather than pass; decide whether `unavailable` should conclude `failure`; and tell
-  `factory-merge-eligibility.mjs` and `docs/merge-policy.md` accordingly.
+  `factory-merge-eligibility.mjs` and `docs/merge-policy.md` accordingly. Separately, the unattended sync merge (below) already
+  requires a `success` `sync-scan` from the gate App for that merge, without making it a ruleset check.
 
 What this does not cover:
 
@@ -101,7 +102,8 @@ What this does not cover:
   encoded payloads, a malicious but ordinary-looking change, logic bugs or vulnerable dependencies (dependency review
   runs on every PR in `commitperclip-review.yml` and covers sync PRs; it is not duplicated). It reads added lines of text
   files only, so a secret in a binary file is not seen, and secrets in test fixtures are flagged like any other.
-- Clean upstream code is unreviewed by design, including clean upstream changes under `.github/`.
+- Clean upstream code is unreviewed by design, including clean upstream changes under `.github/`. The unattended sync merge
+  holds a PR with upstream `.github/` changes for a person until the owner decides otherwise (below).
 - Registered generated files: a sync PR whose merge settles one cannot pass by the sync paths until the
   `verify-generated` check runs in CI and is bound to the gate (see above). Content that is exactly git's automatic merge is clean
   upstream code and is not re-derived.
@@ -130,14 +132,97 @@ The Pi builder guard lets a builder run `gh pr merge <number> --auto --squash` a
 nothing: the GitHub auto-merge setting stays off, so GitHub refuses it, and the workflow above with its hold list
 remains the only unattended merge path.
 
-Upstream-sync pull requests (`factory/sync...` and `factory/upstream-sync...`) are never merged by
-it: they need merge commits, and the workflow always squashes. A merge made with `GITHUB_TOKEN` does
-not start push-triggered workflows on `master` (no lockfile refresh, canary or image for that merge).
+Upstream-sync pull requests are merged by this workflow only when sync auto-merge is switched on, and only as merge
+commits; see the next section. With the switch off (the default) a sync PR is skipped and a person merges it.
+
+A merge made with `GITHUB_TOKEN` does not start push-triggered workflows on `master`. For an ordinary (squash) merge that
+means no lockfile refresh, canary or image for it. For a sync merge the workflow dispatches `refresh-lockfile.yml` itself
+(next section).
 
 Operating it: set the repository variable `FACTORY_AUTO_MERGE_DISABLED` to `true` to stop all factory
-merges at once. Dispatch the workflow with `dry_run=true` (and optionally `pr_number`) to see its
+merges at once (sync merges included; it wins over everything). Dispatch the workflow with `dry_run=true` (and optionally `pr_number`) to see its
 decisions without merging. Everything in this document about people's pull requests, the human
 fallback, and rollback is unchanged.
+
+## Unattended merge of upstream-sync pull requests (TECH-9833)
+
+**Off by default.** Sync PRs are merged by `Factory Auto-Merge` only when the repository variable
+`FACTORY_SYNC_AUTO_MERGE_ENABLED` is exactly `true`. Unset, or any other value, keeps today's behaviour: a sync PR is
+skipped and a person merges it. `FACTORY_AUTO_MERGE_DISABLED=true` still stops everything. Merging the change that
+introduced this rule turns nothing on; setting the variable is a separate, deliberate act.
+
+**Merge commits only.** A sync PR is merged with `merge_method: merge`, pinned to the evaluated head SHA (GitHub refuses it
+if the head moved). The workflow never squashes or rebases a sync-shaped head and never merge-commits anything else:
+the method comes from the pure decision (`evaluateFactoryPr`), which returns `mergeMethod` `merge` only on the sync path.
+
+**What is a sync PR.** The commit shape decides, not the branch name. A new unprivileged `inspect` job (read-only token) fetches
+git objects with the gate's own `sync-fetch.sh` and runs `upstream-sync/cli.mjs gate-merge-facts`, which calls the gate's
+`judgeSync` (so there is one definition). No PR code is checked out or run. Only strictly validated facts reach the merge job
+(`factory-sync-facts.mjs`: the exact head sha, booleans, and path names of plain characters). A missing, malformed or
+other-head result means the shape is unknown and the PR is retried, never merged: if `inspect` fails, nothing merges that run,
+ordinary PRs included. The cases, for a factory-owned, open, non-draft PR:
+
+| Branch | Commit shape | Switch off | Switch on |
+| --- | --- | --- | --- |
+| sync-named (`factory/sync...`, `factory/upstream-sync...`) | any | skip (as before) | see below |
+| sync-named | not sync-shaped | skip | skip: never merge-committed, never squashed; a person decides |
+| not sync-named | sync-shaped | skip: never squashed | skip: never squashed; a person decides |
+| `factory/upstream-sync/<40 hex>` (the builder's name) | sync-shaped | skip | the rules below |
+| other | not sync-shaped | ordinary rules, squash | ordinary rules, squash |
+
+The branch must be exactly `factory/upstream-sync/<40 hex>` for a sync merge. That is also what makes the Kubernetes sandbox
+test really run (its branch filter matches `upstream-sync/`; on a `factory/sync-...` branch the job reports a green no-op).
+
+**Conditions for a sync merge** (all must hold; anything unknown retries on the next run):
+
+1. Factory-owned (as for any factory PR), open, not a draft, base `master`; merge state `clean` or `has_hooks`.
+2. `argus-gate`, `ci-aggregate` and `sync-scan` are each a `success` from the gate App (`5166579`) at the exact head, newest run
+   wins. A flagged scan (`failure`), an unfinished one (`in_progress`), a missing one or one from another app is a person.
+3. The gate's mechanical check passed (`mechanical_ok`): a generated-file line, a failed lockfile, migration, journal or
+   snapshot check is a person.
+4. The resolution diff is within Argus's limits (`within_limits`): a diff too large for Argus is a person.
+5. **The hold list applies to the resolution diff, not to clean upstream files.** The paths are those OUR side changed: for each
+   merge commit, the diff from git's automatic merge of its parents to the commit (conflict resolutions), and for each fix
+   commit, every path it changes. Any of them matching `HOLD_PATH_PATTERNS` is a hold with a comment naming it. Upstream
+   changes migrations and `.github/` most days; holding on the full file list would stop the sync daily, so the full list
+   is not consulted. More than 500 such paths, or a name outside the plain-character set, is a person (a masked name could
+   never match the list).
+6. **Mechanical paths do not count toward the hold.** Lockfiles, migrations, the journal and snapshots are exactly the paths
+   the gate has already proved equal to what the sync tool derives (see above); counting them would hold every sync that
+   settles a migration number. This holds only because condition 3 is required, and a fix commit touching any of them fails
+   that check.
+7. **Pending the owner's decision (TECH-9828): upstream changes under `.github/` hold the PR.** Clean upstream changes to
+   workflows or to the gate itself would otherwise merge unattended. The safe default is to hold such a PR for a person.
+   The rule is one constant, `SYNC_HOLD_UPSTREAM_GITHUB_CHANGES` in `factory-merge-eligibility.mjs` (with
+   `SYNC_UPSTREAM_HOLD_PATTERNS`); the decision is a reviewed change of that file, which is itself under `.github/`. The inspect
+   job computes the fact (any path under `.github/` differs between the chain's base and the head) whatever the constant says.
+
+**What the checks cover.** The Kubernetes sandbox test (`k8s-sandbox-kind.yml`) has an unfiltered `pull_request` trigger, so
+`path_filter.py` requires it for every PR and `ci_aggregate.py` requires the latest run at the head to be a success;
+`ci-aggregate` therefore covers it (and the rest of `pr.yml`), and it is not required a second time. "The fork feature suite" could
+not be identified in this repository (no workflow, document or script by that name); nothing is added for it. If it is a
+separate workflow, it is covered by `ci-aggregate` only if it triggers on `pull_request`.
+
+**After a sync merge.** The merge uses `GITHUB_TOKEN`, so GitHub starts no push-triggered workflow for it. The sync restores
+the lockfile to ours, and `refresh-lockfile.yml` (push on `master`) is what regenerates it, so after a sync merge a separate
+`refresh-lockfile` job (only `actions: write`) dispatches that workflow on `master` with no inputs; `workflow_dispatch`
+events created with `GITHUB_TOKEN` do start runs. That workflow opens a lockfile PR that a person still merges. Not run for
+the sync merge, and left as a known gap: `docker.yml` and `release.yml` image and canary jobs (they are gated to the upstream
+repository and a `push` event, so they do not run on this fork for any merge), and `agent-runtime-images.yml` (needs a
+`version` input and publishes to `ghcr.io/paperclipai`; a person dispatches it if a sync changed `docker/agent-runtime/**`
+or `tools/agent-shim/**`). No credential or bypass actor was added.
+
+**What code cannot guarantee.** "A squash or rebase merge of a sync PR is not possible" cannot be made true by code here. The
+repository's allowed merge methods are repo-wide settings, and a person (or any other workflow, or the repo-admin bypass)
+can still squash a sync PR in the UI. The workflow guarantees only its own behaviour. To make squash and rebase impossible
+for everyone, a person with admin rights must disable "Allow squash merging" and "Allow rebase merging" repository-wide (then
+every other PR must also use merge commits, which is a policy change in its own right), or set "Allowed merge methods" to merge
+commits only in the pull request rule of the `master` ruleset (the live ruleset must be read in full and edited as described
+under Activation; it is not changed here). This change touches no setting.
+
+**Still a person:** a sync PR with a generated-file line or a failed mechanical check; a flagged or unfinished `sync-scan`; hold-list
+paths in the resolution diff; upstream changes under `.github/` (until decided); a resolution diff too large for Argus; a
+sync-shaped head on any other branch name; a sync-named branch whose head is not sync-shaped; an unknown commit shape.
 
 ## Rollback and boundary
 

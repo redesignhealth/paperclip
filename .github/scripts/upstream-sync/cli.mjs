@@ -15,6 +15,7 @@ const COMMANDS = {
   submit: () => import("./commands/submit.mjs"),
   "gate-verify": () => import("./commands/gate-verify.mjs"),
   "gate-scan": () => import("./commands/gate-scan.mjs"),
+  "gate-merge-facts": () => import("./commands/gate-merge-facts.mjs"),
   "verify-generated": () => import("./commands/verify-generated.mjs"),
 };
 

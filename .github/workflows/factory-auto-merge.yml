@@ -7,10 +7,17 @@ name: Factory Auto-Merge
 # checks, `argus-gate` (a service-run Argus APPROVE at the exact head SHA) and `ci-aggregate` (trusted CI at that SHA),
 # are green and were published by the RH PR Approval Gate App (5166579). A same-named check from any other app is
 # ignored. The merge call is pinned to the evaluated head SHA, so a push after the check makes GitHub refuse it.
-# Squash. Rules live in .github/scripts/factory-merge-eligibility.mjs (unit-tested in .github/scripts/tests/).
+# Ordinary factory PRs are SQUASHED. Rules live in .github/scripts/factory-merge-eligibility.mjs (unit-tested in
+# .github/scripts/tests/).
 #
-# Never merged here: any other PR; upstream-sync PRs (they need merge commits); PRs touching the hold list in
-# factory-merge-eligibility.mjs (HOLD_PATH_PATTERNS, summarised in docs/merge-policy.md): a person is told with a comment.
+# UPSTREAM-SYNC PRs (TECH-9833) are merged only when the repo variable FACTORY_SYNC_AUTO_MERGE_ENABLED is exactly `true`
+# (default: unset, so they are skipped and a person merges, as before), and then ONLY as a MERGE COMMIT (a squash or rebase
+# would drop upstream ancestry and make every later sync conflict). Whether a PR is a sync PR is decided from its commit
+# shape by the `inspect` job (the gate's own `judgeSync` over git objects, no PR code run), never from the branch name alone.
+# The hold list then applies to our resolution diff, not to clean upstream files. docs/merge-policy.md has the full rule.
+#
+# Never merged here: any other PR; PRs touching the hold list in factory-merge-eligibility.mjs (HOLD_PATH_PATTERNS,
+# summarised in docs/merge-policy.md): a person is told with a comment.
 #
 # MERGE IDENTITY: this workflow's own GITHUB_TOKEN. It is not a ruleset bypass actor, so the ruleset ("master: human
 # review (bootstrap)": argus-gate and ci-aggregate required) stays fully in force and refuses any merge it would refuse
@@ -18,8 +25,12 @@ name: Factory Auto-Merge
 # GITHUB_TOKEN does not start push-triggered workflows on master (GitHub suppresses them): no refresh-lockfile,
 # release canary (verify_canary, publish_canary), docker or agent-runtime-images run for that merge. They run for the next
 # push by a person; a factory merge gets no canary or image of its own and must be dispatched by hand if one is needed.
+# Exception (TECH-9833): after a SYNC merge the `refresh-lockfile` job dispatches refresh-lockfile.yml, the one that matters.
 #
-# OFF SWITCH: set repository variable FACTORY_AUTO_MERGE_DISABLED to `true` to stop all factory merges at once.
+# OFF SWITCHES: set repository variable FACTORY_AUTO_MERGE_DISABLED to `true` to stop all factory merges at once (it wins over
+# everything). FACTORY_SYNC_AUTO_MERGE_ENABLED must be `true` for sync merges; unset or anything else keeps them off.
+# AFTER A SYNC MERGE the `refresh-lockfile` job dispatches refresh-lockfile.yml (see the comment there), because the merge's
+# own push does not start it.
 # DRY RUN: dispatch with dry_run=true (optionally pr_number) to log decisions without merging.
 
 on:
@@ -47,14 +58,76 @@ concurrency:
 permissions: {}
 
 jobs:
-  merge:
+  # TECH-9833. Unprivileged (contents: read only): decides each candidate's COMMIT SHAPE and, for a sync-shaped head, the
+  # paths our side changed, from git objects fetched into a scratch repository by the gate's own script. No PR code is
+  # checked out or run; the merge job reads back only the strictly validated result (factory-sync-facts.mjs).
+  inspect:
     if: |
       github.ref == 'refs/heads/master' &&
       github.repository_id == '1326789272' &&
       vars.FACTORY_AUTO_MERGE_DISABLED != 'true' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      facts: ${{ steps.inspect.outputs.facts }}
+    steps:
+      - name: Checkout trusted scripts (default-branch SHA of this run, never PR code)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Judge the commit shape of each candidate (objects only; nothing is checked out or run)
+        id: inspect
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          ONLY_PR: ${{ github.event.inputs.pr_number }}
+          FETCH_TOKEN: ${{ github.token }}
+        with:
+          script: |
+            const { pathToFileURL } = require('url');
+            const path = require('path');
+            const scripts = path.join(process.env.GITHUB_WORKSPACE, '.github/scripts');
+            const { isFactoryOwned, gateChecksGreen, BASE_BRANCH } = await import(pathToFileURL(path.join(scripts, 'factory-merge-eligibility.mjs')).href);
+            const { inspectHead, collectFacts } = await import(pathToFileURL(path.join(scripts, 'factory-sync-inspect.mjs')).href);
+            const { owner, repo } = context.repo;
+            const only = process.env.ONLY_PR ? Number(process.env.ONLY_PR) : null;
+            if (process.env.ONLY_PR && !(Number.isInteger(only) && only > 0)) { core.setFailed(`pr_number must be a positive integer, got: ${process.env.ONLY_PR}`); return; }
+            const open = only
+              ? [(await github.rest.pulls.get({ owner, repo, pull_number: only })).data]
+              : await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', base: BASE_BRANCH, per_page: 100 });
+            const candidates = [];
+            for (const p of open) {
+              // Only PRs the merge job could act on: factory-owned, open, not a draft, gate checks already green.
+              if (!isFactoryOwned(p, `${owner}/${repo}`) || p.state !== 'open' || p.draft) continue;
+              const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: p.head.sha, per_page: 100 });
+              if (gateChecksGreen(runs)) candidates.push({ number: p.number, headSha: p.head.sha });
+            }
+            core.info(`${candidates.length} candidate(s) to inspect`);
+            const facts = collectFacts(candidates, c => inspectHead({ prNumber: c.number, headSha: c.headSha, token: process.env.FETCH_TOKEN, workDir: path.join(process.env.RUNNER_TEMP, 'factory-inspect'), log: m => core.info(m) }), m => core.warning(m));
+            core.info(`facts for ${Object.keys(facts).length} PR(s): ${Object.entries(facts).map(([n, f]) => `#${n}=${f.state}`).join(' ')}`);
+            core.setOutput('facts', JSON.stringify(facts));
+
+  merge:
+    needs: inspect
+    # A failed or skipped inspect means no merge at all, ordinary PRs included: the shape of a head must be known before
+    # any merge method is chosen. The schedule retries.
+    if: |
+      github.ref == 'refs/heads/master' &&
+      github.repository_id == '1326789272' &&
+      vars.FACTORY_AUTO_MERGE_DISABLED != 'true' &&
+      needs.inspect.result == 'success' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      sync_merged: ${{ steps.merge.outputs.sync_merged }}
     permissions:
       contents: write
       pull-requests: write
@@ -69,11 +142,14 @@ jobs:
           persist-credentials: false
 
       - name: Evaluate and merge eligible factory PRs
+        id: merge
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         env:
           ONLY_PR: ${{ github.event.inputs.pr_number }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           DISABLED: ${{ vars.FACTORY_AUTO_MERGE_DISABLED }}
+          SYNC_ENABLED: ${{ vars.FACTORY_SYNC_AUTO_MERGE_ENABLED }}
+          FACTS: ${{ needs.inspect.outputs.facts }}
         with:
           script: |
             const { pathToFileURL } = require('url');
@@ -84,7 +160,13 @@ jobs:
             const { owner, repo } = context.repo;
             const repoFull = `${owner}/${repo}`;
             const disabled = process.env.DISABLED === 'true';
+            const syncEnabled = process.env.SYNC_ENABLED === 'true'; // exactly `true`; unset or anything else is off
             const dryRun = process.env.DRY_RUN === 'true';
+            // The commit-shape facts of the inspect job, by PR number. Anything malformed is "no facts": evaluateFactoryPr
+            // then retries (an unknown shape is never merged). Each record is re-validated and bound to the head there.
+            let facts = {};
+            try { const parsed = JSON.parse(process.env.FACTS || '{}'); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) facts = parsed; } catch { facts = {}; }
+            let syncMerged = false;
             const only = process.env.ONLY_PR ? Number(process.env.ONLY_PR) : null;
             if (process.env.ONLY_PR && !(Number.isInteger(only) && only > 0)) { core.setFailed(`pr_number must be a positive integer, got: ${process.env.ONLY_PR}`); return; }
 
@@ -111,31 +193,38 @@ jobs:
                   pr = (await github.rest.pulls.get({ owner, repo, pull_number: c.number })).data;
                 }
                 const sha = pr.head.sha;
-                if (pr.changed_files >= 3000) { core.warning(`PR #${c.number}: ${pr.changed_files} files, file list may be truncated; leaving for a person`); continue; }
-                const files = (await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: c.number, per_page: 100 })).flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
+                const record = Object.hasOwn(facts, String(c.number)) ? facts[String(c.number)] : undefined;
+                // A sync-shaped head is decided on its resolution diff, not on the full file list (which holds all of
+                // upstream's changes and can exceed what the API lists), so the list is neither fetched nor needed.
+                const syncShaped = record?.state === 'sync' && record?.head === sha;
+                if (!syncShaped && pr.changed_files >= 3000) { core.warning(`PR #${c.number}: ${pr.changed_files} files, file list may be truncated; leaving for a person`); continue; }
+                const files = syncShaped ? [] : (await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: c.number, per_page: 100 })).flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
                 const checkRuns = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
 
-                const result = evaluateFactoryPr({ pr, repo: repoFull, files, checkRuns, disabled });
+                const result = evaluateFactoryPr({ pr, repo: repoFull, files, checkRuns, disabled, syncEnabled, sync: record });
                 core.info(`PR #${c.number} @ ${sha.slice(0, 7)}: ${result.action} (${result.reason})`);
 
                 if (result.action === 'hold') {
                   if (dryRun) continue;
-                  const marker = `<!-- factory-auto-merge-hold ${require('crypto').createHash('sha1').update([...new Set(result.paths)].sort().join('\n')).digest('hex')} -->`;
+                  const marker = `<!-- factory-auto-merge-hold ${require('crypto').createHash('sha1').update([result.reason, ...new Set(result.paths)].sort().join('\n')).digest('hex')} -->`;
                   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: c.number, per_page: 100 });
                   if (!comments.some(x => x.body?.includes(marker))) {
                     await github.rest.issues.createComment({ owner, repo, issue_number: c.number, body:
-                      `${marker}\nFactory auto-merge is not merging this PR: it touches hold-list paths (see HOLD_PATH_PATTERNS in factory-merge-eligibility.mjs and docs/merge-policy.md: .github/, migrations and schema, auth and secrets code, release and image files, lockfiles, env files, CODEOWNERS, fork bookkeeping). A person must merge it.\n\n` +
+                      `${marker}\nFactory auto-merge is not merging this PR: ${result.reason}. See HOLD_PATH_PATTERNS in factory-merge-eligibility.mjs and docs/merge-policy.md (.github/, migrations and schema, auth and secrets code, release and image files, lockfiles, env files, CODEOWNERS, fork bookkeeping). A person must merge it.\n\n` +
                       result.paths.map(p => `- \`${p}\``).join('\n') });
                   }
                   continue;
                 }
                 if (result.action !== 'merge') continue;
-                if (dryRun) { core.info(`PR #${c.number}: dry run, would squash-merge at ${sha}`); continue; }
+                // `mergeMethod` is "merge" (a merge commit) only for a sync-shaped head; anything but those two values is a bug.
+                if (result.mergeMethod !== 'squash' && result.mergeMethod !== 'merge') throw new Error(`unexpected merge method: ${result.mergeMethod}`);
+                if (dryRun) { core.info(`PR #${c.number}: dry run, would ${result.mergeMethod}-merge at ${sha}`); continue; }
 
                 // Pinned to the evaluated head SHA: GitHub returns 409 if the head moved.
                 try {
-                  await github.rest.pulls.merge({ owner, repo, pull_number: c.number, sha, merge_method: 'squash' });
-                  core.info(`PR #${c.number} merged at ${sha}`);
+                  await github.rest.pulls.merge({ owner, repo, pull_number: c.number, sha, merge_method: result.mergeMethod });
+                  core.info(`PR #${c.number} merged (${result.mergeMethod}) at ${sha}`);
+                  if (result.mergeMethod === 'merge') syncMerged = true;
                 } catch (e) {
                   // 409: head moved. 405: the ruleset refuses right now. The schedule retries either way.
                   if (e.status === 409 || e.status === 405) { core.warning(`PR #${c.number}: head moved or the ruleset refuses (${e.status}): ${e.message}; retrying next run`); continue; }
@@ -147,4 +236,33 @@ jobs:
                 core.error(`PR #${c.number}: ${e.message}`);
               }
             }
+            core.setOutput('sync_merged', syncMerged ? 'true' : 'false');
             if (failures > 0) core.setFailed(`${failures} factory PR(s) failed to evaluate or merge; the schedule retries`);
+
+  # TECH-9833. A merge made with GITHUB_TOKEN does not start push-triggered workflows, and the sync restores the lockfile to
+  # ours, so `refresh-lockfile.yml` (a push workflow on master, which regenerates it and opens its PR) would otherwise not
+  # run for a sync merge. `workflow_dispatch` events created with GITHUB_TOKEN DO start runs (the documented exception), so
+  # this job dispatches that one workflow, by fixed name, at master, with no inputs. Nothing from a PR reaches it. It is a
+  # separate job so that `actions: write` is held by nothing else. Not dispatched: docker.yml and release.yml (their image
+  # and canary jobs are gated to the upstream repository id and a `push` event, so they never run on this fork), and
+  # agent-runtime-images.yml (needs a version input and publishes to ghcr.io/paperclipai; a person decides).
+  refresh-lockfile:
+    needs: merge
+    if: |
+      !cancelled() &&
+      github.ref == 'refs/heads/master' &&
+      github.repository_id == '1326789272' &&
+      vars.FACTORY_AUTO_MERGE_DISABLED != 'true' &&
+      needs.merge.outputs.sync_merged == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch refresh-lockfile.yml on master
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: 'refresh-lockfile.yml', ref: 'master' });
+            core.info('dispatched refresh-lockfile.yml at master');
