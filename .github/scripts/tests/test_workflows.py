@@ -252,7 +252,7 @@ class VerifySyncJobTests(unittest.TestCase):
         self.assertEqual(self.job["needs"], "classify")
 
     def test_only_the_validated_output_crosses_to_the_gate(self):
-        self.assertEqual(self.job["outputs"], {"sync": "${{ steps.verdict.outputs.sync }}"})
+        self.assertEqual(self.job["outputs"], {"sync": "${{ steps.verdict.outputs.sync }}", "scan": "${{ steps.scanverdict.outputs.scan }}"})
         verdict = next(s for s in steps(self.job) if s.get("id") == "verdict")
         self.assertEqual(verdict["if"], "always()")
         self.assertEqual(verdict["run"], "python3 .github/scripts/sync_gate.py")
@@ -285,6 +285,51 @@ class VerifySyncJobTests(unittest.TestCase):
         text = (REPO_ROOT / ".github" / "scripts" / "upstream-sync" / "lib" / "syncshape.mjs").read_text(encoding="utf-8")
         self.assertIn('UPSTREAM_URL = "https://github.com/paperclipai/paperclip.git"', text)
         self.assertIn('UPSTREAM_BRANCH = "master"', text)
+
+
+class SyncScanWiringTests(unittest.TestCase):
+    """TECH-9829: the no-model scan runs unprivileged beside the shape check and is published as an advisory check."""
+
+    def setUp(self):
+        self.wf = load(REUSABLE_FILE)
+        self.job = self.wf["jobs"]["verify-sync"]
+        self.scan = next(s for s in steps(self.job) if s.get("id") == "scan")
+        self.verdict = next(s for s in steps(self.job) if s.get("id") == "scanverdict")
+        self.publish = next(s for s in steps(self.wf["jobs"]["gate"]) if s.get("name", "").startswith("Publish the sync-scan"))
+
+    def test_scan_step_is_unprivileged_trusted_and_never_fails_the_job(self):
+        self.assertIs(self.scan["continue-on-error"], True)
+        self.assertEqual(self.scan["if"], "steps.judge.outcome == 'success'")
+        self.assertNotIn("GITHUB_TOKEN", self.scan["env"])
+        self.assertIn("upstream-sync/cli.mjs", self.scan["run"])
+        self.assertIn("gate-scan --head", self.scan["run"])
+        self.assertIn('cd "$SCRATCH"', self.scan["run"])
+        self.assertNotIn("${{", self.scan["run"])
+
+    def test_ordinary_prs_skip_the_scan_inside_the_step(self):
+        self.assertIn('grep -q \'"state":"sync"\' "$SYNC_RESULT_FILE" || exit 0', self.scan["run"])
+        self.assertLess(self.scan["run"].index("exit 0"), self.scan["run"].index("gate-scan"))
+
+    def test_only_the_validated_scan_output_leaves_the_job(self):
+        self.assertEqual(self.verdict["if"], "always()")
+        self.assertEqual(self.verdict["run"], "python3 .github/scripts/sync_scan.py validate")
+        self.assertEqual(self.publish["env"]["SCAN"], "${{ needs.verify-sync.outputs.scan }}")
+
+    def test_publish_is_a_separate_last_step_that_cannot_affect_the_gate(self):
+        gate_steps = steps(self.wf["jobs"]["gate"])
+        gate_run_step = next(s for s in gate_steps if s.get("name", "").startswith("Publish the argus-gate"))
+        self.assertLess(gate_steps.index(gate_run_step), gate_steps.index(self.publish))
+        self.assertEqual(self.publish["if"], "${{ !cancelled() }}")
+        self.assertEqual(self.publish["run"], "python3 .github/scripts/sync_scan.py publish")
+        # the gate step is byte-for-byte what it was: it never sees the scan
+        self.assertNotIn("SCAN", gate_run_step["env"])
+        self.assertEqual(set(gate_run_step["env"]), {"GITHUB_TOKEN", "APP_TOKEN", "PR_NUMBER", "EXPECTED_HEAD_SHA", "REQUIRED_WORKFLOWS", "SYNC_SHAPE"})
+
+    def test_scan_is_not_a_required_check_yet(self):
+        for path in (REPO_ROOT / ".github" / "rulesets").glob("*.json"):
+            self.assertNotIn("sync-scan", path.read_text(encoding="utf-8"), path.name)
+        self.assertNotIn("sync-scan", (REPO_ROOT / ".github" / "scripts" / "ci_aggregate.py").read_text(encoding="utf-8"))
+        self.assertNotIn("sync-scan", (REPO_ROOT / ".github" / "scripts" / "factory-merge-eligibility.mjs").read_text(encoding="utf-8"))
 
 
 class GateTestsMirrorTests(unittest.TestCase):
