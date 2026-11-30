@@ -1400,6 +1400,39 @@ export interface RequestConfirmationSecretProposalPayload {
 }
 
 /**
+ * Server-owned block on a `request_confirmation` that mirrors one comms-board proposal an agent run
+ * submitted (TECH-11295). Only the server writes it. Agents cannot create it and cannot resolve the card.
+ */
+export interface RequestConfirmationBoardProposalPayload {
+  version: 1;
+  proposalId: string;
+  kind: string;
+  /** The board's plain-language sentence for what this is, e.g. "Add a document to your agent's memory". */
+  title: string;
+  /** One line of preview. */
+  preview: string;
+  /** Digest of the content the person sees; the decision is only accepted against it. */
+  contentDigest: string;
+  /** The board's decision page for this proposal. */
+  viewUrl: string | null;
+  /** Paperclip user who owns the agent. Only this person's card has Approve and Reject. */
+  ownerUserId: string | null;
+  /** The board refused a decision because the proposal changed after this card was shown. */
+  contentChanged?: boolean;
+}
+
+export interface RequestConfirmationBoardProposalResult {
+  version: 1;
+  decision: "approve" | "reject" | null;
+  /** Paperclip user who decided here. Null when it was decided on the board or withdrawn. */
+  decidedByUserId: string | null;
+  decidedElsewhere: boolean;
+  /** Last board status read for the proposal. */
+  boardStatus: string;
+  decidedAt: string | null;
+}
+
+/**
  * Lifecycle status written back onto the resolved interaction once the operator
  * approves. `approve = run`, so the terminal states are executed/failed/expired —
  * never a bare "accepted".
@@ -1495,6 +1528,7 @@ export interface RequestConfirmationPayload {
   target?: RequestConfirmationTarget | null;
   toolAction?: RequestConfirmationToolActionPayload;
   secretProposal?: RequestConfirmationSecretProposalPayload;
+  boardProposal?: RequestConfirmationBoardProposalPayload;
   connectionAuthorization?: RequestConfirmationConnectionAuthorizationPayload;
 }
 
@@ -1574,6 +1608,7 @@ export interface RequestConfirmationResult {
   } | null;
   toolAction?: RequestConfirmationToolActionResult;
   secretProposal?: RequestConfirmationSecretProposalResult;
+  boardProposal?: RequestConfirmationBoardProposalResult;
 }
 
 export interface RequestCheckboxConfirmationResult extends RequestConfirmationResult {

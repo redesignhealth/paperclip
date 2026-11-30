@@ -96,6 +96,7 @@ describe("instance settings service", () => {
       enableBetaSkills: false,
       enableSummaries: false,
       enableStatusCards: false,
+      enableBoardProposalCards: false,
       enableDecisions: false,
       enableFastResponses: false,
       enableGoalsSidebarLink: true,

@@ -169,6 +169,7 @@ import { managedConnectionsMissingInstall, managedInstallCheck } from "./default
 import { DEFAULT_TOOL_TIMEOUT_MS, MAX_TOOL_TIMEOUT_MS, describeToolTimeout, agentMayUseConnectionTool, agentReadCeilingForConnection, connectionHealthColumns, defaultToolTimeoutMs, grantHasPersonalOAuthAccessToken, isPersonalDefaultMcpInstance } from "./default-mcp-spec.js";
 import { commitToolActionReview } from "./tool-action-review.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { boardProposalLinksService } from "./board-proposal-links.js";
 import {
   createToolRuntimeSupervisor,
   ToolRuntimeSupervisorError,
@@ -1331,6 +1332,7 @@ export function createToolGatewayService(
   });
   const pluginToolDispatcher = options.pluginToolDispatcher;
   const interactions = issueThreadInteractionService(db);
+  const boardProposalLinks = boardProposalLinksService(db);
   const policyService = toolAccessPolicyService(db);
   const secrets = secretService(db);
   // Authentication produces a new session object for every operation. Keep
@@ -12313,6 +12315,20 @@ export function createToolGatewayService(
           },
           tool,
         });
+
+        // A successful board `proposals_submit` from an agent run gets a decision card in this conversation (flagged,
+        // fail-soft: see board-proposal-links.ts). Auto-approved and non-delegable proposals get none.
+        if (connectedMcpExecution && tool.upstreamToolName === "proposals_submit") {
+          await boardProposalLinks.recordSubmit({
+            companyId: session.companyId,
+            agentId: session.agentId,
+            issueId: session.issueId,
+            runId: session.runId,
+            toolName: tool.upstreamToolName,
+            connectionId: tool.connectionId ?? null,
+            result,
+          });
+        }
 
         await writeAudit({
           session,

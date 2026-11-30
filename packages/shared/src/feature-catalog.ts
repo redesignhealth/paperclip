@@ -238,6 +238,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableBoardProposalCards: {
+    title: "Board Proposal Cards",
+    description:
+      "Show comms-board proposals from an agent's own run as Approve and Reject cards in the conversation that raised them. Needs the board's delegated-decision route.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableExternalObjects: {
     title: "External Objects",
     description:

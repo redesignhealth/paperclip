@@ -1442,6 +1442,73 @@ describe("issue thread interaction routes", () => {
     expect(mockInteractionService.create).not.toHaveBeenCalled();
   });
 
+  describe("board-proposal cards are server-only", () => {
+    const boardProposal = {
+      version: 1,
+      proposalId: "hold-1",
+      kind: "linear_progress_update",
+      title: "Do comment on RED-1",
+      preview: "Progress",
+      contentDigest: "sha256:abc",
+      viewUrl: null,
+      ownerUserId: "user-1",
+    };
+    const cardRow = {
+      id: "interaction-board-proposal",
+      kind: "request_confirmation",
+      status: "pending",
+      createdByAgentId: CREATED_AGENT_ID,
+      sourceRunId: RUN_1,
+      requestedResolverPolicy: "human_only",
+      effectiveResolverPolicy: "human_only",
+      payload: { version: 1, prompt: "Do comment on RED-1", boardProposal },
+    };
+
+    it("refuses an agent token creating the payload", async () => {
+      const app = await createApp({ type: "agent", agentId: CREATED_AGENT_ID, companyId: "company-1", runId: RUN_1 });
+      const res = await request(app)
+        .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
+        .send({ kind: "request_confirmation", payload: { version: 1, prompt: "Approve?", boardProposal } });
+      expect(res.status).toBe(422);
+      expect(res.body.error).toContain("payload.boardProposal is server-owned metadata");
+      expect(mockInteractionService.create).not.toHaveBeenCalled();
+    });
+
+    it("refuses a board user creating the payload too", async () => {
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
+        .send({ kind: "request_confirmation", payload: { version: 1, prompt: "Approve?", boardProposal } });
+      expect(res.status).toBe(422);
+      expect(mockInteractionService.create).not.toHaveBeenCalled();
+    });
+
+    it("denies an agent resolving or withdrawing the card, and routes people to the decision endpoint", async () => {
+      mockInteractionService.getForIssue.mockResolvedValueOnce(cardRow).mockResolvedValueOnce(cardRow).mockResolvedValueOnce(cardRow);
+      mockIssueService.getById.mockResolvedValue(createIssue({ status: "todo" }));
+      const agentApp = await createApp({ type: "agent", agentId: ASSIGNEE_AGENT_ID, companyId: "company-1", runId: RUN_2 });
+      const accepted = await request(agentApp)
+        .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-board-proposal/accept")
+        .send({});
+      expect(accepted.status).toBe(403);
+      expect(accepted.body).toMatchObject({ code: "interaction_governed_action_denied" });
+
+      const creatorApp = await createApp({ type: "agent", agentId: CREATED_AGENT_ID, companyId: "company-1", runId: RUN_1 });
+      const withdrawn = await request(creatorApp)
+        .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-board-proposal/withdraw")
+        .send({});
+      expect(withdrawn.status).toBe(403);
+
+      const boardApp = await createApp();
+      const viaGeneric = await request(boardApp)
+        .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-board-proposal/accept")
+        .send({});
+      expect(viaGeneric.status).toBe(422);
+      expect(mockInteractionService.acceptInteraction).not.toHaveBeenCalled();
+      expect(mockInteractionService.withdrawInteraction).not.toHaveBeenCalled();
+    });
+  });
+
   it("executes an accepted secret-proposal confirmation and wakes with verification instructions", async () => {
     const proposalId = "44444444-4444-4444-8444-444444444444";
     const approveSecretProposal = vi.fn().mockResolvedValue({ status: "approved" });

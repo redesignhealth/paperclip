@@ -276,6 +276,7 @@ export const RLS_TABLES_COVERED_BY_LATER_MIGRATION: ReadonlySet<string> = new Se
   "ai_subscriptions",
   "billing_invoice_lines",
   "billing_invoices",
+  "board_proposal_links",
   "browser_use_browsers",
   "browser_use_runs",
   "browser_use_sessions",

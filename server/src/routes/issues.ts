@@ -4590,7 +4590,9 @@ export function issueRoutes(
             (("toolAction" in interaction.payload &&
               interaction.payload.toolAction !== undefined) ||
               ("secretProposal" in interaction.payload &&
-                interaction.payload.secretProposal !== undefined))
+                interaction.payload.secretProposal !== undefined) ||
+              ("boardProposal" in interaction.payload &&
+                interaction.payload.boardProposal !== undefined))
           ),
       );
       if (!designatedReviewConfirmation) {
@@ -5984,6 +5986,7 @@ export function issueRoutes(
         ? (interaction.payload as {
             toolAction?: unknown;
             secretProposal?: unknown;
+            boardProposal?: unknown;
           })
         : null;
     const actor = getActorInfo(req);
@@ -6002,7 +6005,8 @@ export function issueRoutes(
         governedAction:
           interaction.kind === "request_confirmation" &&
           (payload?.toolAction !== undefined ||
-            payload?.secretProposal !== undefined),
+            payload?.secretProposal !== undefined ||
+            payload?.boardProposal !== undefined),
       });
     if (!decision.allowed) {
       return denyIssueThreadInteractionResolution(res, {
@@ -6066,6 +6070,15 @@ export function issueRoutes(
         runId,
       );
     if (!resolutionAuthorization) return false;
+    if (
+      current.kind === "request_confirmation" &&
+      current.payload.boardProposal !== undefined
+    ) {
+      throw unprocessable(
+        "Board proposals are decided through the board proposal decision endpoint",
+        { code: "interaction_board_proposal_decision_route" },
+      );
+    }
     return { interactionSvc, current, resolutionAuthorization } as const;
   }
 
@@ -16835,6 +16848,14 @@ export function issueRoutes(
           "payload.secretProposal is server-owned metadata and cannot be supplied when creating an interaction",
         );
       }
+      if (
+        req.body.kind === "request_confirmation" &&
+        req.body.payload?.boardProposal !== undefined
+      ) {
+        throw unprocessable(
+          "payload.boardProposal is server-owned metadata and cannot be supplied when creating an interaction",
+        );
+      }
 
       // Plan-document confirmation targets are validated authoritatively inside
       // issueThreadInteractionService.create, which re-reads the plan document's
@@ -17597,6 +17618,16 @@ export function issueRoutes(
 
       const interactionSvc = issueThreadInteractionService(db);
       const current = await interactionSvc.getForIssue(issue, interactionId);
+      // A board-proposal card is the board's, not the agent's: an agent cannot withdraw (hide) it.
+      if (
+        req.actor.type === "agent" &&
+        current.kind === "request_confirmation" &&
+        current.payload.boardProposal !== undefined
+      ) {
+        throw forbidden("Agents cannot withdraw a board proposal card", {
+          code: "interaction_governed_action_denied",
+        });
+      }
       if (
         !(await assertIssueThreadInteractionWithdrawalAllowed(
           req,
