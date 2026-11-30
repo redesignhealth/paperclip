@@ -222,7 +222,16 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
 
 const OPEN_ROUTINE_EXECUTION_CONSTRAINT = "issues_open_routine_execution_uq";
 const ROUTINE_EXECUTION_SLOT_CONFLICT_CODE = "routine_execution_slot_conflict";
-const COMMENT_CONVERSATION_WAKE_REASONS = new Set(["issue_reopened_via_comment", "issue_commented"]);
+const ROUTINE_EXECUTION_ISSUE_MISSING_CODE = "routine_execution_issue_missing";
+// Comment-originated wake reasons come from issue-tree-control's shared set
+// (issue_commented, issue_reopened_via_comment, issue_comment_mentioned); routes/issues.ts emits
+// the same three. A new comment-originated wake reason must be added to that set.
+const COMMENT_CONVERSATION_WAKE_REASONS: ReadonlySet<string> = ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS;
+// A queued run that hits the routine slot is deferred a bounded number of times with
+// backoff (a non-persistent slot conflict clears when the live sibling finishes), then ends
+// with ROUTINE_EXECUTION_SLOT_CONFLICT_CODE. State lives in the run's contextSnapshot.
+const ROUTINE_SLOT_CONFLICT_DEFER_DELAYS_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
+const ROUTINE_SLOT_CONFLICT_CONTEXT_KEY = "routineSlotConflict";
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
 
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
@@ -1298,6 +1307,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         updatedAt: claimedAt,
       };
       const issueScope = and(eq(issues.id, issueId), eq(issues.companyId, run.companyId));
+      const slotConflict = () => new HttpError(
+        409,
+        "Another execution of this routine is already in progress for this issue's fingerprint",
+        { code: ROUTINE_EXECUTION_SLOT_CONFLICT_CODE },
+      );
       try {
         // Savepoint: a unique violation would otherwise abort the whole claim transaction.
         await tx.transaction(async (savepoint) => {
@@ -1305,31 +1319,58 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
       } catch (error) {
         if (!isUniqueViolation(error, OPEN_ROUTINE_EXECUTION_CONSTRAINT)) throw error;
-        // Another execution issue of the same routine + fingerprint already holds the
-        // live-execution slot (issues_open_routine_execution_uq).
+        // A different execution issue of the same routine + fingerprint already holds the
+        // live-execution slot (issues_open_routine_execution_uq). Detach only an issue that a
+        // comment reopened from a terminal status; anything else is a transient conflict.
         const wakeReason = readNonEmptyString(context.wakeReason);
-        if (!wakeReason || !COMMENT_CONVERSATION_WAKE_REASONS.has(wakeReason)) {
-          throw new HttpError(
-            409,
-            "Another execution of this routine is already in progress for this issue's fingerprint",
-            { code: ROUTINE_EXECUTION_SLOT_CONFLICT_CODE },
-          );
+        if (!wakeReason || !COMMENT_CONVERSATION_WAKE_REASONS.has(wakeReason) ||
+            !(await wasReopenedViaComment(tx, wakeReason))) {
+          throw slotConflict();
         }
-        // A person commented on an older, finished execution that a comment reopened.
-        // It is a conversation, not a scheduled execution: detach it from the routine's
-        // live-execution slot (the scheduler keeps its protection because the live
-        // sibling still holds the slot) and bind the reply run.
-        const [current] = await tx.select({ originFingerprint: issues.originFingerprint })
-          .from(issues).where(issueScope);
-        await tx.update(issues).set({
-          ...bindValues,
-          originFingerprint: `${current?.originFingerprint ?? "default"}#conversation:${issueId}`,
-        }).where(issueScope);
+        // The read, the detach and the bind share one savepoint, so a rollback cannot leave a
+        // detached-but-unbound row.
+        const suffix = `#conversation:${issueId}`;
+        try {
+          await tx.transaction(async (savepoint) => {
+            const [current] = await savepoint.select({ originFingerprint: issues.originFingerprint })
+              .from(issues).where(issueScope).for("update");
+            if (!current) {
+              throw new HttpError(404, "Issue no longer exists; the queued run cannot be bound", {
+                code: ROUTINE_EXECUTION_ISSUE_MISSING_CODE,
+              });
+            }
+            await savepoint.update(issues).set({
+              ...bindValues,
+              ...(current.originFingerprint.endsWith(suffix)
+                ? {}
+                : { originFingerprint: `${current.originFingerprint}${suffix}` }),
+            }).where(issueScope);
+          });
+        } catch (detachError) {
+          if (isUniqueViolation(detachError, OPEN_ROUTINE_EXECUTION_CONSTRAINT)) throw slotConflict();
+          throw detachError;
+        }
         logger.info(
           { runId: claimedRun.id, issueId, wakeReason },
           "claimQueuedRun: detached reopened routine execution issue from the routine's live-execution slot",
         );
       }
+    }
+    // Durable evidence that a comment reopened this issue from done/cancelled: the wake reason,
+    // the reopen marker on the run context, or the reopen activity entry (mention wakes carry neither).
+    async function wasReopenedViaComment(tx: Db, wakeReason: string) {
+      if (wakeReason === "issue_reopened_via_comment") return true;
+      const reopenedFrom = readNonEmptyString(context.reopenedFrom);
+      if (reopenedFrom === "done" || reopenedFrom === "cancelled") return true;
+      const [entry] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.companyId, run.companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issueId!),
+        eq(activityLog.action, "issue.updated"),
+        sql`${activityLog.details} ->> 'reopened' = 'true'`,
+        sql`${activityLog.details} ->> 'reopenedFrom' in ('done', 'cancelled')`,
+      )).limit(1);
+      return Boolean(entry);
     }
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
     const queuedCommentIds = queuedCommentIdsFromRunContext(context);
@@ -2016,7 +2057,38 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // (an unverifiable interrupt receipt, a manual wake with no user). Those rows
   // do not change, so the claim fails the same way on every pass and restart.
   function isPermanentClaimRejection(err: unknown): err is HttpError {
-    return err instanceof HttpError && (err.status === 403 || claimRejectionCode(err) === ROUTINE_EXECUTION_SLOT_CONFLICT_CODE);
+    return err instanceof HttpError && (err.status === 403 || claimRejectionCode(err) === ROUTINE_EXECUTION_ISSUE_MISSING_CODE);
+  }
+
+  function isRoutineSlotConflict(err: unknown): err is HttpError {
+    return err instanceof HttpError && claimRejectionCode(err) === ROUTINE_EXECUTION_SLOT_CONFLICT_CODE;
+  }
+
+  function readRoutineSlotConflictState(run: typeof heartbeatRuns.$inferSelect) {
+    const state = parseObject(parseObject(run.contextSnapshot)[ROUTINE_SLOT_CONFLICT_CONTEXT_KEY]);
+    const attempts = typeof state.attempts === "number" ? state.attempts : 0;
+    const notBefore = typeof state.notBefore === "string" ? Date.parse(state.notBefore) : NaN;
+    return { attempts, notBefore: Number.isFinite(notBefore) ? notBefore : null };
+  }
+
+  // Keep the queued run, but not in a tight loop: park it until a backoff elapses, at most
+  // ROUTINE_SLOT_CONFLICT_DEFER_DELAYS_MS.length times. Returns false once the budget is spent.
+  async function deferRoutineSlotConflict(run: typeof heartbeatRuns.$inferSelect) {
+    const { attempts } = readRoutineSlotConflictState(run);
+    if (attempts >= ROUTINE_SLOT_CONFLICT_DEFER_DELAYS_MS.length) return false;
+    const notBefore = new Date(Date.now() + ROUTINE_SLOT_CONFLICT_DEFER_DELAYS_MS[attempts]!);
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: {
+        ...parseObject(run.contextSnapshot),
+        [ROUTINE_SLOT_CONFLICT_CONTEXT_KEY]: { attempts: attempts + 1, notBefore: notBefore.toISOString() },
+      },
+      updatedAt: new Date(),
+    }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "queued")));
+    logger.warn(
+      { runId: run.id, attempt: attempts + 1, maxAttempts: ROUTINE_SLOT_CONFLICT_DEFER_DELAYS_MS.length, notBefore },
+      "queued heartbeat run deferred: another execution of the routine holds the live-execution slot",
+    );
+    return true;
   }
 
   function claimRejectionCode(err: HttpError): string | null {
@@ -2244,6 +2316,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       for (const queuedRun of prioritizedRuns) {
         if (claimedRuns.length >= availableSlots) break;
+        const slotConflictState = readRoutineSlotConflictState(queuedRun);
+        if (slotConflictState.notBefore !== null && slotConflictState.notBefore > Date.now()) continue;
         let sandboxSlot: SandboxSlotDecision | null = null;
         if (sandboxProvider) {
           const issueId = readNonEmptyString(parseObject(queuedRun.contextSnapshot).issueId);
@@ -2265,6 +2339,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         try {
           claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects);
         } catch (err) {
+          if (isRoutineSlotConflict(err)) {
+            if (!(await deferRoutineSlotConflict(queuedRun))) rejectedClaims.push({ run: queuedRun, err });
+            continue;
+          }
           if (isPermanentClaimRejection(err)) {
             rejectedClaims.push({ run: queuedRun, err });
             continue;

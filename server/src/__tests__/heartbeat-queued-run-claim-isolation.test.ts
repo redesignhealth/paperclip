@@ -10,6 +10,7 @@ import {
   externalAgentHolds,
   issues,
   authUsers,
+  activityLog,
   companyMemberships,
 } from "@paperclipai/db";
 import {
@@ -18,6 +19,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { runningProcesses } from "../adapters/index.ts";
+import { isUniqueViolation } from "../db-errors.ts";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -297,7 +299,9 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
       return { routineId, liveIssueId, reopenedIssueId, liveRunId, base };
     }
 
-    async function queueWakeRun(companyId: string, agentId: string, issueId: string, wakeReason: string) {
+    async function queueWakeRun(
+      companyId: string, agentId: string, issueId: string, wakeReason: string, extraContext: Record<string, unknown> = {},
+    ) {
       const { runId } = await insertQueuedRun(companyId, agentId, {
         reason: wakeReason,
         requestedByActorType: "user",
@@ -305,7 +309,7 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
         payload: { manualUserWake: true, issueId },
       }, new Date(Date.now() - 60_000));
       await db.update(heartbeatRuns)
-        .set({ contextSnapshot: { issueId, wakeReason } })
+        .set({ contextSnapshot: { issueId, wakeReason, ...extraContext } })
         .where(sql`${heartbeatRuns.id} = ${runId}`);
       return runId;
     }
@@ -326,23 +330,157 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
       expect(live).toMatchObject({ originFingerprint: FINGERPRINT, executionRunId: seeded.liveRunId, status: "in_progress" });
 
       // The scheduler-side protection is unchanged: the live issue still holds the slot.
-      await expect(db.insert(issues).values({
+      const duplicate = await db.insert(issues).values({
         ...seeded.base, title: "Duplicate scheduler execution", status: "todo", executionRunId: seeded.liveRunId,
-      })).rejects.toMatchObject({ cause: { constraint_name: "issues_open_routine_execution_uq" } });
+      }).then(() => null, (error: unknown) => error);
+      expect(isUniqueViolation(duplicate, "issues_open_routine_execution_uq")).toBe(true);
     });
 
-    it("cancels a non-comment claim that hits the routine slot instead of retrying forever", async () => {
+    async function issueRow(id: string) {
+      const [row] = await db.select().from(issues).where(sql`${issues.id} = ${id}`);
+      return row!;
+    }
+
+    async function conflictState(runId: string) {
+      const [row] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(sql`${heartbeatRuns.id} = ${runId}`);
+      return (row!.contextSnapshot as Record<string, any>).routineSlotConflict as { attempts: number; notBefore: string } | undefined;
+    }
+
+    async function makeDeferralDue(runId: string, attempts?: number) {
+      const [row] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(sql`${heartbeatRuns.id} = ${runId}`);
+      const context = row!.contextSnapshot as Record<string, any>;
+      await db.update(heartbeatRuns).set({
+        contextSnapshot: {
+          ...context,
+          routineSlotConflict: {
+            attempts: attempts ?? context.routineSlotConflict.attempts,
+            notBefore: new Date(Date.now() - 1_000).toISOString(),
+          },
+        },
+      }).where(sql`${heartbeatRuns.id} = ${runId}`);
+    }
+
+    it("detaches an issue_comment_mentioned wake on a reopened issue and claims it", async () => {
+      const { companyId, agentId } = await insertAgent();
+      const seeded = await seedRoutineExecutions(companyId, agentId);
+      const runId = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_comment_mentioned", { reopenedFrom: "done" });
+
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+
+      expect(await runStatus(runId)).toMatchObject({ status: "succeeded", errorCode: null });
+      expect((await issueRow(seeded.reopenedIssueId)).originFingerprint)
+        .toBe(`${FINGERPRINT}#conversation:${seeded.reopenedIssueId}`);
+    });
+
+    it("detaches a mention wake when the reopen is only recorded in the activity log", async () => {
+      const { companyId, agentId } = await insertAgent();
+      const seeded = await seedRoutineExecutions(companyId, agentId);
+      await db.insert(activityLog).values({
+        companyId, actorType: "user", actorId: "board-user", action: "issue.updated", entityType: "issue",
+        entityId: seeded.reopenedIssueId, details: { reopened: true, reopenedFrom: "done" },
+      });
+      const runId = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_comment_mentioned");
+
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+
+      expect(await runStatus(runId)).toMatchObject({ status: "succeeded" });
+      expect((await issueRow(seeded.reopenedIssueId)).originFingerprint).toContain("#conversation:");
+    });
+
+    it("does not detach a plain issue_commented wake on a never-terminal issue; it gets a bounded retry", async () => {
+      const { companyId, agentId } = await insertAgent();
+      const seeded = await seedRoutineExecutions(companyId, agentId);
+      const runId = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_commented");
+
+      await heartbeat.resumeQueuedRuns();
+
+      expect(await runStatus(runId)).toMatchObject({ status: "queued" });
+      expect((await issueRow(seeded.reopenedIssueId)).originFingerprint).toBe(FINGERPRINT);
+      expect((await conflictState(runId))?.attempts).toBe(1);
+      // Backoff: further recovery passes before the deadline do not retry the claim.
+      await heartbeat.resumeQueuedRuns();
+      expect((await conflictState(runId))?.attempts).toBe(1);
+    });
+
+    it("retries a non-comment wake with backoff and claims it once the sibling releases the slot", async () => {
       const { companyId, agentId } = await insertAgent();
       const seeded = await seedRoutineExecutions(companyId, agentId);
       const runId = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_assigned");
 
-      await expect(heartbeat.resumeQueuedRuns()).resolves.toBeUndefined();
+      await heartbeat.resumeQueuedRuns();
+      expect(await runStatus(runId)).toMatchObject({ status: "queued", errorCode: null });
+      expect((await conflictState(runId))?.attempts).toBe(1);
+
+      await db.update(issues).set({ status: "done", executionRunId: null })
+        .where(sql`${issues.id} = ${seeded.liveIssueId}`);
+      await makeDeferralDue(runId);
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+
+      expect(await runStatus(runId)).toMatchObject({ status: "succeeded", errorCode: null });
+      expect((await issueRow(seeded.reopenedIssueId)).originFingerprint).toBe(FINGERPRINT);
+    });
+
+    it("ends with routine_execution_slot_conflict once the bounded retries are exhausted", async () => {
+      const { companyId, agentId } = await insertAgent();
+      const seeded = await seedRoutineExecutions(companyId, agentId);
+      const runId = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_assigned");
+
+      let attempts = 0;
+      for (; attempts < 20; attempts += 1) {
+        await heartbeat.resumeQueuedRuns();
+        if ((await runStatus(runId)).status !== "queued") break;
+        await makeDeferralDue(runId);
+      }
 
       expect(await runStatus(runId)).toMatchObject({ status: "cancelled", errorCode: "routine_execution_slot_conflict" });
-      const [reopened] = await db.select().from(issues).where(sql`${issues.id} = ${seeded.reopenedIssueId}`);
-      expect(reopened.originFingerprint).toBe(FINGERPRINT);
-      await expect(heartbeat.resumeQueuedRuns()).resolves.toBeUndefined();
-      expect(await runStatus(runId)).toMatchObject({ status: "cancelled" });
+      expect(attempts).toBe(5);
+    });
+
+    it("never doubles the conversation suffix, on repeated detach or when it is already present", async () => {
+      const { companyId, agentId } = await insertAgent();
+      const seeded = await seedRoutineExecutions(companyId, agentId);
+      const suffixed = `${FINGERPRINT}#conversation:${seeded.reopenedIssueId}`;
+
+      const first = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_reopened_via_comment");
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      expect(await runStatus(first)).toMatchObject({ status: "succeeded" });
+      expect((await issueRow(seeded.reopenedIssueId)).originFingerprint).toBe(suffixed);
+
+      // Another detach attempt against an already-suffixed issue whose slot is also taken.
+      const sibling = randomUUID();
+      await db.update(issues).set({ status: "todo", executionRunId: null })
+        .where(sql`${issues.id} = ${seeded.reopenedIssueId}`);
+      await db.insert(issues).values({
+        ...seeded.base, id: sibling, originFingerprint: suffixed, title: "Holder", status: "in_progress",
+        assigneeAgentId: agentId, executionRunId: seeded.liveRunId,
+      });
+      const second = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_reopened_via_comment");
+      await heartbeat.resumeQueuedRuns();
+
+      expect((await issueRow(seeded.reopenedIssueId)).originFingerprint).toBe(suffixed);
+      expect(await runStatus(second)).toMatchObject({ status: "queued" });
+      expect((await conflictState(second))?.attempts).toBe(1);
+    });
+
+    it("leaves the no-conflict path unchanged", async () => {
+      const { companyId, agentId } = await insertAgent();
+      const seeded = await seedRoutineExecutions(companyId, agentId);
+      await db.update(issues).set({ status: "done", executionRunId: null })
+        .where(sql`${issues.id} = ${seeded.liveIssueId}`);
+      const runId = await queueWakeRun(companyId, agentId, seeded.reopenedIssueId, "issue_commented");
+
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+
+      expect(await runStatus(runId)).toMatchObject({ status: "succeeded", errorCode: null });
+      expect((await issueRow(seeded.reopenedIssueId)).originFingerprint).toBe(FINGERPRINT);
+      expect(await conflictState(runId)).toBeUndefined();
     });
   });
 });
