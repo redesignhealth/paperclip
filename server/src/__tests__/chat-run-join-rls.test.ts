@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import postgres from "postgres";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -51,9 +51,11 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-chat-join-");
     owner = postgres(tempDb.connectionString, { max: 1, onnotice: () => {} });
-    await owner.unsafe(
-      `CREATE ROLE ${APP_ROLE} LOGIN PASSWORD '${APP_ROLE_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`,
-    );
+    await owner.unsafe(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_ROLE}') THEN
+        CREATE ROLE ${APP_ROLE} LOGIN PASSWORD '${APP_ROLE_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+      END IF;
+    END $$`);
     await owner.unsafe(`GRANT USAGE ON SCHEMA public TO ${APP_ROLE}`);
     await owner.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${APP_ROLE}`);
     const url = new URL(tempDb.connectionString);
@@ -63,6 +65,12 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
     appDb = createDb(url.toString());
     await seedBigCompany();
   }, 300_000);
+
+  // Fixture tests skip foreign keys with the replica role; never let a failed
+  // test leave it on for the next one.
+  afterEach(async () => {
+    await owner?.unsafe(`SET session_replication_role = origin`);
+  });
 
   afterAll(async () => {
     await app?.end();
@@ -80,6 +88,7 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
   async function seedBigCompany() {
     const c = bigCompany;
     await owner.unsafe(`SET session_replication_role = replica`);
+    try {
     await owner.unsafe(
       `insert into companies (id, name, issue_prefix, require_board_approval_for_new_agents) values ('${c}', 'Big', 'TBIG', false)`,
     );
@@ -132,13 +141,47 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
         case when g <= 5 then jsonb_build_object('attempts', 1) else jsonb_build_object('final', true, 'pad', repeat('r', 500)) end,
         now() - (g || ' minutes')::interval, now() - (g || ' minutes')::interval
       from generate_series(1, 3000) g join _c cv on cv.rn = g`);
-    await owner.unsafe(`SET session_replication_role = origin`);
+    } finally {
+      await owner.unsafe(`SET session_replication_role = origin`);
+    }
     await owner.unsafe(`analyze`);
   }
 
-  async function explain(querySql: string, params: unknown[]) {
-    return flattenPlan(await app.unsafe(`explain (analyze, buffers, format json) ${querySql}`, params as never[]));
+  const literal = (v: unknown): string =>
+    v === null || v === undefined ? "null"
+      : v instanceof Date ? `'${v.toISOString()}'`
+      : typeof v === "number" || typeof v === "boolean" ? String(v)
+      : `'${String(v).replace(/'/g, "''")}'`;
+
+  type PlanMode = "bound parameters" | "generic plan";
+  const planModes: PlanMode[] = ["bound parameters", "generic plan"];
+
+  /**
+   * "bound parameters" explains with the values visible to the planner (what a
+   * first execution sees). "generic plan" PREPAREs the statement and forces a
+   * generic plan, which is what postgres.js prepared statements switch to after
+   * a few executions: parameters are opaque, so any partial-index predicate that
+   * depends on one cannot be proven and the index silently stops being used.
+   */
+  async function explain(querySql: string, params: unknown[], mode: PlanMode = "bound parameters") {
+    if (mode === "bound parameters") {
+      return flattenPlan(await app.unsafe(`explain (analyze, buffers, format json) ${querySql}`, params as never[]));
+    }
+    await app.unsafe(`deallocate all`);
+    await app.unsafe(`prepare chat_generic_probe as ${querySql}`);
+    try {
+      await app.unsafe(`set plan_cache_mode = force_generic_plan`);
+      return flattenPlan(
+        await app.unsafe(`explain (analyze, buffers, format json) execute chat_generic_probe(${params.map(literal).join(", ")})`),
+      );
+    } finally {
+      await app.unsafe(`reset plan_cache_mode`);
+      await app.unsafe(`deallocate chat_generic_probe`);
+    }
   }
+
+  const buffersOf = (root: PlanNode): number =>
+    (root["Shared Hit Blocks"] ?? 0) + (root["Shared Read Blocks"] ?? 0);
 
   const relationNodes = (nodes: PlanNode[], relation: string) =>
     nodes.filter((n) => n["Relation Name"] === relation);
@@ -156,56 +199,60 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
   // Plans, production-shaped volume, RLS app role
   // ---------------------------------------------------------------------------
   describe("plans", () => {
-    it("run milestone candidates: driven from live conversations through indexed uuid binding arms", async () => {
-      const since = new Date(Date.now() - 24 * 3600_000);
-      const { sql: querySql, params } = buildChatRunMilestoneCandidateQuery(appDb, {
-        since,
-        pageSize: 200,
-        pageCursor: null,
-      }).toSQL();
-      const { nodes, root } = await explain(querySql, params);
-      const runs = relationNodes(nodes, "heartbeat_runs");
-      // Three arms, each reading heartbeat_runs; none may be a Seq Scan.
-      expect(runs.length).toBeGreaterThanOrEqual(3);
-      expect(runs.filter((n) => n["Node Type"].includes("Seq Scan"))).toEqual([]);
-      const conditions = nodes.map((n) => `${n["Index Cond"] ?? ""}`).join("\n");
-      expect(conditions).toMatch(/native_issue_id = chat_conversations\.issue_id/);
-      expect(conditions).toMatch(/issue_id = chat_conversations_\d\.issue_id/);
-      // Conversations are read through the live partial index, not the full table.
-      expect(nodes.some((n) => n["Index Name"] === "chat_conversations_live_idx")).toBe(true);
-      // The legacy context arm reads the small partial index, not every issue-less run.
-      expect(nodes.some((n) => n["Index Name"] === "heartbeat_runs_company_ctx_bound_updated_idx")).toBe(true);
-      for (const n of runs) expect(n["Rows Removed by Filter"] ?? 0).toBeLessThanOrEqual(50);
-      // The old plan read 13-15k buffers on this data (every run of each agent, per endpoint).
-      expect(root["Shared Hit Blocks"] + (root["Shared Read Blocks"] ?? 0)).toBeLessThan(4_000);
-    }, 120_000);
+    for (const mode of planModes) {
+      it(`run milestone candidates: driven from live conversations through indexed uuid binding arms (${mode})`, async () => {
+        const since = new Date(Date.now() - 24 * 3600_000);
+        const { sql: querySql, params } = buildChatRunMilestoneCandidateQuery(appDb, {
+          since,
+          pageSize: 200,
+          pageCursor: null,
+        }).toSQL();
+        const { nodes, root } = await explain(querySql, params, mode);
+        const runs = relationNodes(nodes, "heartbeat_runs");
+        // Three arms, each reading heartbeat_runs; none may be a Seq Scan.
+        expect(runs.length).toBeGreaterThanOrEqual(3);
+        expect(runs.filter((n) => n["Node Type"].includes("Seq Scan"))).toEqual([]);
+        const conditions = nodes.map((n) => `${n["Index Cond"] ?? ""}`).join("\n");
+        expect(conditions).toMatch(/native_issue_id = chat_conversations(_\d+)?\.issue_id/);
+        expect(conditions).toMatch(/\bissue_id = chat_conversations(_\d+)?\.issue_id/);
+        // Conversations are read through the live partial index, not the full table.
+        expect(nodes.some((n) => n["Index Name"] === "chat_conversations_live_idx")).toBe(true);
+        // The legacy context arm reads the small partial index, not every issue-less run.
+        expect(nodes.some((n) => n["Index Name"] === "heartbeat_runs_company_ctx_bound_updated_idx")).toBe(true);
+        for (const n of runs) expect(n["Rows Removed by Filter"] ?? 0).toBeLessThanOrEqual(50);
+        // The old plan read 13-15k buffers on this data (every run of each agent, per endpoint).
+        expect(buffersOf(root)).toBeLessThan(4_000);
+      }, 120_000);
 
-    it("stopped GitHub response comments: live partial index on chat_actions, correlated indexed run probes, no hash over every run", async () => {
-      const { sql: querySql, params } = buildStoppedGitHubResponseCommentsQuery(appDb, 10).toSQL();
-      const { nodes, root } = await explain(querySql, params);
-      expect(nodes.some((n) => n["Index Name"] === "chat_actions_github_response_live_idx")).toBe(true);
-      expect(relationNodes(nodes, "chat_actions").filter((n) => n["Node Type"].includes("Seq Scan"))).toEqual([]);
-      const runs = relationNodes(nodes, "heartbeat_runs");
-      expect(runs.length).toBeGreaterThanOrEqual(3);
-      expect(runs.filter((n) => n["Node Type"].includes("Seq Scan"))).toEqual([]);
-      expect(nodes.filter((n) => n["Node Type"] === "Hash" && (n.Plans ?? []).some((c) => c["Relation Name"] === "heartbeat_runs"))).toEqual([]);
-      // The old plan hashed all 9k terminal runs: ~28k buffers here.
-      expect(root["Shared Hit Blocks"] + (root["Shared Read Blocks"] ?? 0)).toBeLessThan(2_000);
-    }, 120_000);
+      it(`stopped GitHub response comments: live partial indexes, correlated indexed run probes, no hash over every run (${mode})`, async () => {
+        const { sql: querySql, params } = buildStoppedGitHubResponseCommentsQuery(appDb, 10).toSQL();
+        const { nodes, root } = await explain(querySql, params, mode);
+        expect(nodes.some((n) => n["Index Name"] === "chat_actions_github_response_live_idx")).toBe(true);
+        expect(relationNodes(nodes, "chat_actions").filter((n) => n["Node Type"].includes("Seq Scan"))).toEqual([]);
+        const runs = relationNodes(nodes, "heartbeat_runs");
+        expect(runs.length).toBeGreaterThanOrEqual(3);
+        expect(runs.filter((n) => n["Node Type"].includes("Seq Scan"))).toEqual([]);
+        // The legacy arm repeats the partial index predicate, so it can use that index.
+        expect(nodes.some((n) => n["Index Name"] === "heartbeat_runs_company_null_issue_created_id_idx")).toBe(true);
+        expect(nodes.filter((n) => n["Node Type"] === "Hash" && (n.Plans ?? []).some((c) => c["Relation Name"] === "heartbeat_runs"))).toEqual([]);
+        // The old plan hashed all 9k terminal runs: ~28k buffers here.
+        expect(buffersOf(root)).toBeLessThan(2_000);
+      }, 120_000);
 
-    it("inbound wakeup notice sweep: the owner is fetched by primary key, not by scanning the company's wakeups per action", async () => {
-      const { sql: querySql, params } = buildInboundWakeNoticeCandidateQuery(appDb, { limit: 50, cursor: null }).toSQL();
-      const { nodes, root } = await explain(querySql, params);
-      const owners = nodes.filter((n) => n.Alias === "chat_notice_owner");
-      expect(owners.length).toBeGreaterThan(0);
-      for (const n of owners) {
-        expect(n["Index Name"]).toBe("agent_wakeup_requests_pkey");
-        expect(n["Index Cond"]).toMatch(/\(id = /);
-        expect(n["Rows Removed by Filter"] ?? 0).toBe(0);
-      }
-      // Before: an Index Scan on (company_id) with ~6k rows removed per action, ~9M buffers, ~30-50 s.
-      expect(root["Shared Hit Blocks"]).toBeLessThan(80_000);
-    }, 300_000);
+      it(`inbound wakeup notice sweep: the owner is fetched by primary key, not by scanning the company's wakeups per action (${mode})`, async () => {
+        const { sql: querySql, params } = buildInboundWakeNoticeCandidateQuery(appDb, { limit: 50, cursor: null }).toSQL();
+        const { nodes, root } = await explain(querySql, params, mode);
+        const owners = nodes.filter((n) => n.Alias === "chat_notice_owner");
+        expect(owners.length).toBeGreaterThan(0);
+        for (const n of owners) {
+          expect(n["Index Name"]).toBe("agent_wakeup_requests_pkey");
+          expect(n["Index Cond"]).toMatch(/\(id = /);
+          expect(n["Rows Removed by Filter"] ?? 0).toBe(0);
+        }
+        // Before: an Index Scan on (company_id) with ~6k rows removed per action, ~9M buffers, ~30-50 s.
+        expect(buffersOf(root)).toBeLessThan(80_000);
+      }, 300_000);
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -264,7 +311,7 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
         const addRun = async (
           key: string,
           minutesAgo: number,
-          columns: { native?: string; issue?: string; context: Record<string, unknown>; linkConversation?: string },
+          columns: { native?: string; issue?: string; context: Record<string, unknown>; linkConversations?: string[] },
         ) => {
           const runId = uuid();
           const commentId = uuid();
@@ -278,14 +325,13 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
             ],
           );
           // The run must trace back to an inbound message of its conversation to be a candidate.
-          const conversationKey = key;
-          await owner.unsafe(
-            `insert into chat_message_links (id, company_id, endpoint_id, conversation_id, comment_id, provider_message_id, direction)
-             values ($1, $2, $3, $4, null, $5, 'inbound')`,
-            [uuid(), fx.company, fx.endpoint, conversations[columns.linkConversation ?? conversationKey], `m-${runId}`],
-          );
-          // chat_message_links.comment_id has an FK; with FKs skipped we can point it at the run's wake comment.
-          await owner.unsafe(`update chat_message_links set comment_id = $1 where provider_message_id = $2`, [commentId, `m-${runId}`]);
+          for (const conversationKey of columns.linkConversations ?? [key]) {
+            await owner.unsafe(
+              `insert into chat_message_links (id, company_id, endpoint_id, conversation_id, comment_id, provider_message_id, direction)
+               values ($1, $2, $3, $4, $5, $6, 'inbound')`,
+              [uuid(), fx.company, fx.endpoint, conversations[conversationKey], commentId, `m-${runId}-${conversationKey}`],
+            );
+          }
         };
         await addRun("native", 10, { native: bound.native, context: { issueId: bound.decoy } });
         await addRun("issueColumn", 9, { issue: bound.issueColumn, context: { issueId: bound.issueColumn } });
@@ -293,11 +339,13 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
         await addRun("contextTaskId", 7, { context: { taskId: bound.contextTaskId } });
         await addRun("issueColumnBeatsContext", 6, { issue: bound.issueColumnBeatsContext, context: { issueId: bound.decoy } });
         // Native id wins over issue_id: bound to `decoy`'s conversation, never to its issue_id's.
-        await addRun("nativeBeatsIssueColumn", 5, { linkConversation: "decoy", native: bound.decoy, issue: bound.nativeBeatsIssueColumn, context: { issueId: bound.nativeBeatsIssueColumn } });
+        // The run traces back to an inbound message in BOTH conversations, so a wrong
+        // precedence would surface it in the nativeBeatsIssueColumn conversation too.
+        await addRun("nativeBeatsIssueColumn", 5, { linkConversations: ["decoy", "nativeBeatsIssueColumn"], native: bound.decoy, issue: bound.nativeBeatsIssueColumn, context: { issueId: bound.nativeBeatsIssueColumn } });
         // Conversation is not live.
         await addRun("settledConversation", 4, { issue: bound.settledConversation, context: { issueId: bound.settledConversation } });
         // Not bound to any conversation.
-        await addRun("unbound", 3, { linkConversation: "native", issue: await fx.makeIssue(), context: {} });
+        await addRun("unbound", 3, { linkConversations: ["native"], issue: await fx.makeIssue(), context: {} });
         // Message links were attached per run key above; the decoy conversation is also fed by the native-beats run.
         await owner.unsafe(`SET session_replication_role = origin`);
 
@@ -383,9 +431,8 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
           await mk({ key: "native", native: true }),
           await mk({ key: "issue column", issueColumn: true, context: true }),
           await mk({ key: "legacy context only", context: true }),
-          await mk({ key: "null result", result: null }).then((r) => ({ ...r, key: "null result is non-final but has no run" })),
+          await mk({ key: "null result", native: true, result: null }),
         ];
-        // Only the first three have a bound run; the fourth has no binding at all.
         const excluded = [
           await mk({ key: "final", native: true, result: { final: true } }),
           await mk({ key: "still running newer run", native: true, newerRunning: true }),
@@ -397,8 +444,8 @@ describeEmbeddedPostgres("chat run/conversation joins and chat_actions sweeps (R
         await owner.unsafe(`SET session_replication_role = origin`);
         const rows = await buildStoppedGitHubResponseCommentsQuery(appDb, 50);
         const mine = new Set(rows.map((r) => r.deliveryId));
-        expect([...returned.slice(0, 3)].every((r) => mine.has(r.deliveryId)), "bound runs returned").toBe(true);
-        expect(mine.has(returned[3]!.deliveryId), "no run to bind").toBe(false);
+        // A null result is non-final (coalesce(result->>'final', 'false') <> 'true'), so it is returned too.
+        for (const r of returned) expect(mine.has(r.deliveryId), r.key).toBe(true);
         for (const r of excluded) expect(mine.has(r.deliveryId), r.key).toBe(false);
       }, 120_000);
     });

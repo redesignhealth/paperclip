@@ -156,7 +156,9 @@ function runIssueBindingArms(alias: string, issue: SQL): SQL[] {
   return [
     sql`${run}.native_issue_id = ${issue}`,
     sql`${run}.native_issue_id::text is null and ${run}.issue_id = ${issue}`,
-    sql`${run}.native_issue_id is null and ${run}.issue_id is null and ${run}.context_snapshot->>'issueId' = ${issue}::text`,
+    // `->> 'issueId' is not null` repeats the partial index predicate verbatim:
+    // `->>` is not leakproof, so under RLS the planner cannot infer it from the equality.
+    sql`${run}.native_issue_id is null and ${run}.issue_id is null and ${run}.context_snapshot->>'issueId' is not null and ${run}.context_snapshot->>'issueId' = ${issue}::text`,
   ];
 }
 
@@ -185,7 +187,9 @@ export function buildStoppedGitHubResponseCommentsQuery(db: Db, limit: number) {
       .innerJoin(chatConversations, and(eq(chatConversations.id, chatActions.conversationId), eq(chatConversations.companyId, chatActions.companyId)))
       .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
       .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, chatActions.companyId)))
-      .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
+      // Literals, not bind parameters: a generic prepared plan cannot prove the
+      // partial index chat_actions_github_response_live_idx predicate from parameters.
+      .where(and(sql`${chatActions.kind} = 'github_response_comment' and ${chatActions.status} = 'processed'`,
         sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
         sql`(${anyOf(latestStoppedRunExists)})`,
       )).orderBy(asc(chatActions.updatedAt)).limit(limit);

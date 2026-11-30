@@ -207,7 +207,8 @@ type ChatRunMilestoneCandidate = {
   companyId: string;
   endpointId: string;
   conversationId: string;
-  agentName: string;
+  /** null only when the agent row is missing or hidden by row-level security. */
+  agentName: string | null;
 };
 
 type SafeNativeChatProgressCandidate = {
@@ -667,7 +668,7 @@ export function buildChatRunMilestoneCandidateQuery(
     pageSize: number;
     pageCursor: { updatedAt: Date; runId: string; conversationId: string } | null;
   },
-) {
+): PromiseLike<ChatRunMilestoneCandidate[]> & { toSQL(): { sql: string; params: unknown[] } } {
   const { since, pageSize, pageCursor } = input;
   const issueIdFromContext = boundRunIssueIdSql();
   const milestoneFromStatus = sql<string>`case
@@ -780,15 +781,17 @@ export function buildChatRunMilestoneCandidateQuery(
   ];
   const arm = (binding: SQL) => db
       .select({
-        runId: heartbeatRuns.id,
+        // Distinct output names (the union members would otherwise all expose
+        // "id"), so the outer ORDER BY can name its columns.
+        runId: sql<string>`${heartbeatRuns.id}`.as("run_id"),
         runStatus: heartbeatRuns.status,
         runErrorCode: heartbeatRuns.errorCode,
-        runUpdatedAt: heartbeatRuns.updatedAt,
+        runUpdatedAt: sql<Date>`${heartbeatRuns.updatedAt}`.mapWith(heartbeatRuns.updatedAt).as("run_updated_at"),
         issueId: chatConversations.issueId,
         companyId: chatConversations.companyId,
         endpointId: chatConversations.endpointId,
-        conversationId: chatConversations.id,
-        agentName: sql<string>`${agents.name}`,
+        conversationId: sql<string>`${chatConversations.id}`.as("conversation_id"),
+        agentName: agents.name,
       })
       .from(heartbeatRuns)
       .innerJoin(
@@ -796,7 +799,11 @@ export function buildChatRunMilestoneCandidateQuery(
         and(
           eq(chatConversations.companyId, heartbeatRuns.companyId),
           binding,
-          inArray(chatConversations.state, ["active", "waiting"]),
+          // A literal, not bind parameters: the partial index
+          // chat_conversations_live_idx is only usable when the planner can
+          // prove its predicate, which a generic (prepared) plan cannot do for
+          // a parameter.
+          sql`${chatConversations.state} in ('active', 'waiting')`,
         ),
       )
       .innerJoin(
@@ -967,12 +974,10 @@ export function buildChatRunMilestoneCandidateQuery(
       )
       .limit(pageSize);
   const [first, second, third] = bindingArms.map(arm);
-  // Positional ORDER BY (union members repeat the column name "id"):
-  // 4 = runUpdatedAt, 1 = runId, 8 = conversationId.
   return first!
     .unionAll(second!)
     .unionAll(third!)
-    .orderBy(sql`4 asc`, sql`1 asc`, sql`8 asc`)
+    .orderBy(sql`run_updated_at asc`, sql`run_id asc`, sql`conversation_id asc`)
     .limit(pageSize);
 }
 
@@ -1022,6 +1027,10 @@ export async function enqueueChatRunMilestones(
       if (inserted >= limit) break;
       const milestone = milestoneForStatus(row.runStatus, row.runErrorCode);
       if (!milestone) continue;
+      // The agents join is LEFT for planning reasons; a missing or hidden agent
+      // row must not reach user-facing text (it was an inner join before).
+      const agentName = row.agentName;
+      if (agentName === null) continue;
       const bindingCacheKey = `${row.companyId}:${row.issueId}:${row.runId}`;
       let bindings = bindingsCache.get(bindingCacheKey);
       if (!bindings) {
@@ -1096,7 +1105,7 @@ export async function enqueueChatRunMilestones(
               classification: "external",
               source: "safe_milestone",
               text: safeMilestoneText({
-                agentName: row.agentName,
+                agentName,
                 errorCode: row.runErrorCode,
                 milestone,
                 issueId: row.issueId,

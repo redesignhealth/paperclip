@@ -31,7 +31,6 @@ export function buildInboundWakeNoticeCandidateQuery(
       sql`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
     const payloadIssueId = payloadUuid(sql`${chatActions.payload}->>'issueId'`);
     const payloadCommentId = payloadUuid(sql`${chatActions.payload}->>'commentId'`);
-    const coalescedOwnerId = sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId'`;
     const sourceRemoved = sql`exists (select 1 from issue_comments removed_comment
       where removed_comment.company_id = ${chatActions.companyId}
         and removed_comment.issue_id = ${payloadIssueId}
