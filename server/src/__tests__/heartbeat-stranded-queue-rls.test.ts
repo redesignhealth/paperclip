@@ -54,7 +54,11 @@ describeEmbeddedPostgres("stranded-queue sweep and latest-run row lookup (RLS ap
     ownerDb = createDb(tempDb.connectionString);
     const owner = postgres(tempDb.connectionString, { max: 1, onnotice: () => {} });
     try {
-      await owner.unsafe(`CREATE ROLE ${APP_ROLE} LOGIN PASSWORD '${APP_ROLE_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`);
+      await owner.unsafe(`DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_ROLE}') THEN
+          CREATE ROLE ${APP_ROLE} LOGIN PASSWORD '${APP_ROLE_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+        END IF;
+      END $$`);
       await owner.unsafe(`GRANT USAGE ON SCHEMA public TO ${APP_ROLE}`);
       await owner.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${APP_ROLE}`);
     } finally {
@@ -177,25 +181,96 @@ const oldLatest = (companyId: string, issueId: string) => db.select().from(heart
       expect(newRows).toEqual(oldRows);
       for (const id of [strandedWake, interactionWake, otherCompanyWake, mentionedWake]) expect(newRows).toContain(id);
       expect(newRows).toHaveLength(4);
-      // Order is updated_at ascending.
-      expect(newRows).toEqual([strandedWake, interactionWake, otherCompanyWake, mentionedWake].sort((x, y) => 0 || [strandedWake, interactionWake, otherCompanyWake, mentionedWake].indexOf(x) - [strandedWake, interactionWake, otherCompanyWake, mentionedWake].indexOf(y)));
+      // Order is updated_at ascending (oldest first), as seeded above.
+      expect(newRows).toEqual([strandedWake, interactionWake, otherCompanyWake, mentionedWake]);
       // The cutoff behaves identically.
       const cutoff = new Date(Date.now() - 35_000);
       expect((await buildStrandedQueuesQuery(db, cutoff)).map((r) => r.wake.id)).toEqual((await oldStranded(cutoff)).map((r) => r.wake.id));
+      // A company scope returns exactly that company's slice of the old result.
+      const oldFull = await oldStranded(null);
+      for (const c of [a, b]) {
+        expect((await buildStrandedQueuesQuery(db, null, c.companyId)).map((r) => r.wake.id))
+          .toEqual(oldFull.filter((r) => r.wake.companyId === c.companyId).map((r) => r.wake.id));
+      }
       // An inactive company's wakes are not returned.
       await ownerDb.update(companies).set({ status: "paused" }).where(eq(companies.id, b.companyId));
-      expect((await buildStrandedQueuesQuery(db, null)).map((r) => r.wake.id)).not.toContain(otherCompanyWake);
-      await ownerDb.update(companies).set({ status: "active" }).where(eq(companies.id, b.companyId));
+      try {
+        expect((await buildStrandedQueuesQuery(db, null)).map((r) => r.wake.id)).not.toContain(otherCompanyWake);
+      } finally {
+        await ownerDb.update(companies).set({ status: "active" }).where(eq(companies.id, b.companyId));
+      }
     }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   });
 
   describe("latest run row (stranded-queue loop)", () => {
-    it("matches the old statement for linked, native, foreign-native and legacy rows", async () => {
-      const { companyId, agentId } = await seedCompany("latest");
+    // Combinations of every field the old statement and the 0313 trigger look at.
+    // The trigger would normalise issue_id from native_issue_id / the snapshot, so
+    // it is disabled while seeding to reach combinations it cannot otherwise
+    // produce (legacy rows predate it; prod data may not obey it).
+    const TRIGGER = "heartbeat_runs_set_scope_kind";
+    type Ref = "null" | "X" | "Y";
+    const refs: Ref[] = ["null", "X", "Y"];
+    const snapRefs: Array<Ref | "absent"> = ["absent", "X", "Y"];
+
+    it("returns exactly the old result set for every combination of issue_id / native_issue_id / snapshot issueId / taskId, bar rows bound to another issue", async () => {
+      const { companyId, agentId } = await seedCompany("latest-matrix");
+      const issueX = randomUUID();
+      const issueY = randomUUID();
+      await ownerDb.insert(issues).values([{ id: issueX, companyId, title: "X" }, { id: issueY, companyId, title: "Y" }]);
+      const val = (r: Ref | "absent") => (r === "X" ? issueX : r === "Y" ? issueY : null);
+      const combos: Array<{ id: string; issueId: Ref; native: Ref; snap: Ref | "absent"; task: Ref | "absent" }> = [];
+      let minute = 0;
+      await ownerDb.execute(sql`alter table heartbeat_runs disable trigger ${sql.raw(TRIGGER)}`);
+      try {
+        for (const issueId of refs) for (const native of refs) for (const snap of snapRefs) for (const task of snapRefs) {
+          const id = randomUUID();
+          const snapshot: Record<string, string> = {};
+          if (val(snap)) snapshot.issueId = val(snap)!;
+          if (val(task)) snapshot.taskId = val(task)!;
+          await ownerDb.insert(heartbeatRuns).values({
+            id, companyId, agentId, status: "failed", invocationSource: "manual", scopeKind: "issue",
+            createdAt: new Date(Date.UTC(2026, 0, 1, 0, minute++)),
+            issueId: val(issueId), nativeIssueId: val(native), contextSnapshot: snapshot,
+          });
+          combos.push({ id, issueId, native, snap, task });
+        }
+      } finally {
+        await ownerDb.execute(sql`alter table heartbeat_runs enable trigger ${sql.raw(TRIGGER)}`);
+      }
+      const byId = new Map(combos.map((c) => [c.id, c]));
+      // Oracle for the old statement, evaluated as the table owner in plain SQL.
+      const oldSet = ((await ownerDb.execute(sql`
+        select id from heartbeat_runs
+        where company_id = ${companyId}::uuid
+          and context_snapshot->>'issueId' = ${issueX}
+          and (native_issue_id is null or native_issue_id::text = ${issueX})
+        order by created_at desc, id desc`)) as unknown as Array<{ id: string }>).map((r) => r.id);
+      expect(oldSet.length).toBeGreaterThan(0);
+      // The old statement as the app role agrees with the oracle on the winner.
+      expect((await oldLatest(companyId, issueX))[0]?.id).toBe(oldSet[0]);
+      // New set = old set minus runs bound (issue_id) to a different issue.
+      const expected = oldSet.filter((id) => byId.get(id)!.issueId !== "Y");
+      const dropped = oldSet.filter((id) => !expected.includes(id));
+      expect(dropped.length).toBeGreaterThan(0);
+      for (const id of dropped) expect(byId.get(id)).toMatchObject({ issueId: "Y", snap: "X" });
+      // Peel the new query's winners one at a time and compare the whole ordering.
+      const seen: string[] = [];
+      for (;;) {
+        const row = await getLatestIssueRunRow(db, companyId, issueX);
+        if (!row) break;
+        seen.push(row.id);
+        expect(row.invocationSource).toBe("manual"); // full row, not a projection
+        await ownerDb.delete(heartbeatRuns).where(eq(heartbeatRuns.id, row.id));
+        expect(seen.length).toBeLessThanOrEqual(combos.length);
+      }
+      expect(seen).toEqual(expected);
+    }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+    it("matches the old statement through the trigger-normalised insert path, case-insensitively, scoped to the company", async () => {
+      const { companyId, agentId } = await seedCompany("latest-trigger");
       const issueId = randomUUID();
-      await ownerDb.insert(issues).values({ id: issueId, companyId, title: "I" });
       const otherIssue = randomUUID();
-      await ownerDb.insert(issues).values({ id: otherIssue, companyId, title: "O" });
+      await ownerDb.insert(issues).values([{ id: issueId, companyId, title: "I" }, { id: otherIssue, companyId, title: "O" }]);
       const base = { companyId, agentId, invocationSource: "manual" as const, status: "failed" };
       const at = (d: string) => new Date(`2026-05-${d}T00:00:00Z`);
       const same = async () => {
@@ -211,20 +286,20 @@ const oldLatest = (companyId: string, issueId: string) => db.select().from(heart
       const linked = randomUUID();
       await ownerDb.insert(heartbeatRuns).values({ ...base, id: linked, createdAt: at("02"), issueId, contextSnapshot: { issueId } });
       expect(await same()).toBe(linked);
-      // Newer run whose native issue is a different issue must be skipped.
-      const foreignNative = randomUUID();
-      await ownerDb.insert(heartbeatRuns).values({ ...base, id: foreignNative, createdAt: at("03"), issueId, nativeIssueId: otherIssue, contextSnapshot: { issueId } });
+      // A newer run whose snapshot names no issue (only a taskId) is not a match.
+      await ownerDb.insert(heartbeatRuns).values({ ...base, id: randomUUID(), createdAt: at("03"), issueId, contextSnapshot: { taskId: issueId } });
+      expect(await same()).toBe(linked);
+      // A newer run natively bound to another issue is skipped (the trigger moves it to that issue).
+      await ownerDb.insert(heartbeatRuns).values({ ...base, id: randomUUID(), createdAt: at("04"), issueId, nativeIssueId: otherIssue, contextSnapshot: { issueId } });
       expect(await same()).toBe(linked);
       const nativeSame = randomUUID();
-      await ownerDb.insert(heartbeatRuns).values({ ...base, id: nativeSame, createdAt: at("04"), issueId, nativeIssueId: issueId, contextSnapshot: { issueId } });
+      await ownerDb.insert(heartbeatRuns).values({ ...base, id: nativeSame, createdAt: at("05"), issueId, nativeIssueId: issueId, contextSnapshot: { issueId } });
       expect(await same()).toBe(nativeSame);
       const newerLegacy = randomUUID();
-      await ownerDb.insert(heartbeatRuns).values({ ...base, id: newerLegacy, createdAt: at("05"), issueId: null, contextSnapshot: { issueId } });
+      await ownerDb.insert(heartbeatRuns).values({ ...base, id: newerLegacy, createdAt: at("06"), issueId: null, contextSnapshot: { issueId } });
       expect(await same()).toBe(newerLegacy);
-      // Full row, not a projection.
-      const row = await getLatestIssueRunRow(db, companyId, issueId);
-      expect(row?.invocationSource).toBe("manual");
-      // Company scoping and non-uuid key.
+      // A UUID-shaped key is matched case-insensitively (ids are stored lowercase).
+      expect((await getLatestIssueRunRow(db, companyId, issueId.toUpperCase()))?.id).toBe(newerLegacy);
       expect(await getLatestIssueRunRow(db, randomUUID(), issueId)).toBeNull();
       expect(await getLatestIssueRunRow(db, companyId, "PAP-1")).toBeNull();
     }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
@@ -321,9 +396,15 @@ const oldLatest = (companyId: string, issueId: string) => db.select().from(heart
         const { sql: q, params } = buildLatestIssueRunRowQuery(db, issueRowFallbackConditions(companyId, legacyIssue)).toSQL();
         const { nodes } = await explain(q, params, bindTenant);
         expect(nodes.filter((n) => n["Node Type"].includes("Seq Scan"))).toEqual([]);
-        // Either index may serve it (both carry company_id first); what matters is
-        // that issue_id IS NULL is an Index Cond and the jsonb test only filters.
-        const scan = nodes.find((n) => (n["Index Name"] ?? "").startsWith("heartbeat_runs_company_") && (n["Index Cond"] ?? "").includes("issue_id IS NULL"));
+        // Either index may serve it. The partial index
+        // heartbeat_runs_company_null_issue_created_id_idx carries issue_id IS NULL
+        // in its predicate (not the Index Cond); the general one carries it as an
+        // Index Cond. Either way the jsonb test must only filter.
+        const scan = nodes.find((n) => {
+          const name = n["Index Name"] ?? "";
+          if (name === "heartbeat_runs_company_null_issue_created_id_idx") return true;
+          return name.startsWith("heartbeat_runs_company_") && (n["Index Cond"] ?? "").includes("issue_id IS NULL");
+        });
         expect(scan, JSON.stringify(nodes, null, 1)).toBeDefined();
         for (const n of nodes) expect(n["Rows Removed by Filter"] ?? 0).toBeLessThanOrEqual(25);
       });

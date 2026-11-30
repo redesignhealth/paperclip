@@ -143,7 +143,9 @@ function nativeIssueCondition(issueId: string): SQL {
  * 0313), so such a run belongs to that other issue. Prod has none of those.
  */
 export function getLatestIssueRunRow(db: Db, companyId: string, issueId: string) {
-  return selectLatestIssueRun(db, companyId, issueId, [], { row: true, strictSnapshot: true });
+  return selectLatestIssueRun(db, companyId, issueId, [], { row: true, strictSnapshot: true }) as Promise<
+    typeof heartbeatRuns.$inferSelect | null
+  >;
 }
 
 // Exported so tests can EXPLAIN the exact production queries.
