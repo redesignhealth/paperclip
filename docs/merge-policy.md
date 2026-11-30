@@ -61,8 +61,8 @@ the machine gate is live.
   with `MIGRATION_MISMATCH`: `merge-clean` routes real collisions to `start-conflict` because both journals conflict, so it
   only arises from a hand-built merge, and it needs `start-conflict`'s settlement or a person.
   Generated files: the gate cannot run generators, so it does not accept a generated-file line. The
-  `sync-generated` workflow (`verify-generated`) regenerates and fails on any difference for merge-shaped PRs and counts
-  toward `ci-aggregate`, but its definition is the PR's own copy, so it is not yet bound to the gate.
+  `verify-generated` command regenerates and fails on any difference for a merge-shaped head, but no workflow runs it
+  yet: a `pull_request` workflow reads its definition from the PR's own copy, so the gate could not rely on it.
 - **Empty.** A merge-only head whose recomputed document is byte-equal to the empty document (clean merges, no fix
   commits, no mechanical lines) passes `argus-gate` without a review, provided no ordinary Argus round exists for that
   head: a `BLOCKING` or unfinished ordinary round still decides. `ci-aggregate` still applies.
@@ -71,7 +71,7 @@ What this does not cover:
 
 - Clean upstream code is unreviewed by design, including clean upstream changes under `.github/`.
 - Registered generated files: a sync PR whose merge settles one cannot pass by the sync paths until the
-  `sync-generated` check is bound to the gate (see above). Content that is exactly git's automatic merge is clean
+  `verify-generated` check runs in CI and is bound to the gate (see above). Content that is exactly git's automatic merge is clean
   upstream code and is not re-derived.
 - The repo-admin bypass on the master ruleset (TECH-9840) is unchanged.
 
