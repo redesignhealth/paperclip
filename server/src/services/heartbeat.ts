@@ -73,7 +73,7 @@ import {
   isProcessAlive,
   createHeartbeatRecovery,
 } from "./heartbeat/recovery.js";
-import { AI_CONNECTION_BUSY_RETRY_REASON } from "../modules/run-dispatch/domain/wake-context.js";
+import { AI_CONNECTION_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
   WORKSPACE_BUSY_ERROR_CODE,
@@ -988,6 +988,7 @@ export function heartbeatService(
     retryScheduledRetryNow,
     scheduleBoundedRetry,
   } = createHeartbeatRetries(db, {
+    startNextQueuedRunForAgent,
     hasCaseHandoffForRun: async (run) => Boolean(await pendingCaseHandoffForRun(db, run.id, run.companyId)),
     appendRunEvent,
     escalatePlanApprovalResumeFailureNeedsAttention,
@@ -1560,6 +1561,15 @@ export function heartbeatService(
   // emits. The emission runs in the background: it never blocks the
   // caller's remaining lifecycle work, because emitAgentTaskRun never
   // throws (it logs and swallows its own failures).
+  // Pre-dispatch deferral cancellations. These runs never held a workspace.
+  function isNonHolderDeferralErrorCode(errorCode: string | null | undefined) {
+    return (
+      errorCode === WORKSPACE_BUSY_ERROR_CODE ||
+      errorCode === AI_CONNECTION_BUSY_RETRY_REASON ||
+      errorCode === "ai_connection_pool_exhausted"
+    );
+  }
+
   function emitTerminalAgentTaskRun(
     updated: typeof heartbeatRuns.$inferSelect,
     previousStatus: string | null,
@@ -1574,8 +1584,7 @@ export function heartbeatService(
     // waking on them would make parked retries wake each other in a loop.
     if (
       previousStatus === "running" &&
-      updated.errorCode !== WORKSPACE_BUSY_ERROR_CODE &&
-      updated.errorCode !== AI_CONNECTION_BUSY_RETRY_REASON
+      !isNonHolderDeferralErrorCode(updated.errorCode)
     ) {
       void wakeWorkspaceBusyRetries(updated.companyId);
     }

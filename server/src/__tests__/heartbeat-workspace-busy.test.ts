@@ -208,6 +208,16 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     return await heartbeat.getRun(runId);
   }
 
+  async function waitForRunStatus(runId: string, status: string, timeoutMs: number) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const run = await heartbeat.getRun(runId);
+      if (run?.status === status) return run;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return await heartbeat.getRun(runId);
+  }
+
   // A deferral does two writes in order: first it cancels the original run,
   // then it inserts the scheduled-retry row. waitForRunToLeaveActiveStates
   // returns after the first write, so a read of the retry row can land before
@@ -1034,13 +1044,72 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     // The holder finishes through the normal status path; no scheduler tick runs.
     await heartbeat.cancelRun(fixture.holderRunId, "test holder finished");
 
-    const deadline = Date.now() + 10_000;
-    let woken = await heartbeat.getRun(parked!.id);
-    while (woken?.status === "scheduled_retry" && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      woken = await heartbeat.getRun(parked!.id);
-    }
-    expect(woken?.status).not.toBe("scheduled_retry");
+    const finished = await waitForRunStatus(parked!.id, "succeeded", 5_000);
+    expect(finished?.status).toBe("succeeded");
+    expect(executedRunIds).toContain(parked!.id);
+  });
+
+  it("wakes only one waiter per workspace and chains the next waiter when it finishes, with no ping-pong", async () => {
+    const fixture = await seedWorkspaceFixture();
+    const secondIssueId = randomUUID();
+    const [holderIssue] = await db.select().from(issues).where(eq(issues.id, fixture.holderIssueId));
+    await db.insert(issues).values({
+      id: secondIssueId,
+      companyId: fixture.companyId,
+      title: "Second deferred issue",
+      status: "in_progress",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: fixture.nonAssigneeAgentId,
+      projectId: fixture.projectId,
+      projectWorkspaceId: fixture.projectWorkspaceId,
+      issueNumber: 3,
+      identifier: `${(holderIssue.identifier ?? "T-1").split("-")[0]}-3`,
+      executionWorkspaceSettings: { sharedWorkspaceConcurrency: "serialize" },
+    });
+
+    const firstRun = await heartbeat.invoke(
+      fixture.agentId,
+      "assignment",
+      { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+      "system",
+    );
+    expect((await waitForRunToLeaveActiveStates(firstRun!.id))?.status).toBe("cancelled");
+    const firstParked = await waitForRetryRun(firstRun!.id);
+    const secondRun = await heartbeat.invoke(
+      fixture.nonAssigneeAgentId,
+      "assignment",
+      { issueId: secondIssueId, wakeReason: "issue_assigned" },
+      "system",
+    );
+    expect((await waitForRunToLeaveActiveStates(secondRun!.id))?.status).toBe("cancelled");
+    const secondParked = await waitForRetryRun(secondRun!.id);
+    expect(firstParked?.status).toBe("scheduled_retry");
+    expect(secondParked?.status).toBe("scheduled_retry");
+
+    await heartbeat.cancelRun(fixture.holderRunId, "test holder finished");
+
+    // Both waiters finish well inside the fallback timer: the first is woken by
+    // the holder's release, the second by the first waiter's release.
+    const [firstDone, secondDone] = await Promise.all([
+      waitForRunStatus(firstParked!.id, "succeeded", 8_000),
+      waitForRunStatus(secondParked!.id, "succeeded", 8_000),
+    ]);
+    expect(firstDone?.status).toBe("succeeded");
+    expect(secondDone?.status).toBe("succeeded");
+    expect(executedRunIds).toEqual(expect.arrayContaining([firstParked!.id, secondParked!.id]));
+
+    // No ping-pong: neither woken waiter was deferred a second time, so no run
+    // in the company reached a second workspace-busy attempt. (An agent's
+    // follow-up run for its still-open issue may legitimately defer once more
+    // behind the other waiter; that run is a new run at attempt 0 or 1.)
+    const attempts = await db
+      .select({ attempt: heartbeatRuns.scheduledRetryAttempt })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.companyId, fixture.companyId));
+    expect(Math.max(...attempts.map((row) => row.attempt))).toBeLessThanOrEqual(1);
+    expect((await heartbeat.getRun(firstParked!.id))?.scheduledRetryAttempt).toBe(1);
+    expect((await heartbeat.getRun(secondParked!.id))?.scheduledRetryAttempt).toBe(1);
   });
 
   it("still cancels an assignee retry at promotion when the issue is reassigned", async () => {
