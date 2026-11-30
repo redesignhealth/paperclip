@@ -1684,6 +1684,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         return;
       }
 
+      const unauthorizedReplyRuntimeContext = async () =>
+        runtimeContext ??
+        runtimeContextForRecord(
+          (await endpointRecord(endpoint.id)) ??
+            (() => {
+              throw new Error("Chat endpoint is unavailable");
+            })(),
+        );
       const principalResolution = await ensurePrincipal(
         endpoint,
         message.author,
@@ -1896,14 +1904,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             thread,
             deliveryId: activeDelivery.id,
             resourceId: resource?.id,
-            runtimeContext: async () =>
-              runtimeContext ??
-              runtimeContextForRecord(
-                (await endpointRecord(endpoint.id)) ??
-                  (() => {
-                    throw new Error("Chat endpoint is unavailable");
-                  })(),
-              ),
+            userId: message.author.userId,
+            runtimeContext: unauthorizedReplyRuntimeContext,
           });
         }
         return;
@@ -2437,8 +2439,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         return { actorUserId: taskUserId, comment, conversation, issue, receiptActionId };
       };
-      let principalRevokedAtCommit = false;
-      const taskMutation = await db.transaction(async (tx) => {
+      const { taskMutation, principalRevoked } = await db.transaction(async (tx) => {
         // Admission and durable task mutation are separate so the provider
         // webhook can return inside its response budget. Take the endpoint and
         // destination locks again at the authoritative mutation boundary for
@@ -2504,7 +2505,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           !destinationStillAllowed ||
           !currentPrincipalAuthorization.allowed
         ) {
-          principalRevokedAtCommit = slackUnauthorizedReplyApplies({
+          const principalRevoked = slackUnauthorizedReplyApplies({
             provider: currentEndpoint.provider,
             addressed,
             endpointAllowed: endpointStillAllowed && mentionStillAllowed,
@@ -2584,33 +2585,30 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 ),
               ),
             );
-          return null;
+          return { taskMutation: null, principalRevoked };
         }
         // Close completion takes this endpoint lock in its receipt transaction.
         // Recheck after the lock: an old input held between precheck and task
         // mutation must not create work after that control commits.
-        if (await filterPreControlSource(tx)) return null;
-        return persistTaskMutation(
-          tx,
-          currentPrincipalAuthorization.sponsorUserId ? { ...currentEndpoint, sponsorUserId: currentPrincipalAuthorization.sponsorUserId } : currentEndpoint,
-          currentPrincipalAuthorization.userId,
-        );
+        if (await filterPreControlSource(tx)) return { taskMutation: null, principalRevoked: false };
+        return {
+          taskMutation: await persistTaskMutation(
+            tx,
+            currentPrincipalAuthorization.sponsorUserId ? { ...currentEndpoint, sponsorUserId: currentPrincipalAuthorization.sponsorUserId } : currentEndpoint,
+            currentPrincipalAuthorization.userId,
+          ),
+          principalRevoked: false,
+        };
       });
       if (!taskMutation) {
-        if (principalRevokedAtCommit) {
+        if (principalRevoked) {
           await replyToUnauthorizedSender({
             endpoint,
             thread,
             deliveryId: activeDelivery.id,
             resourceId: resource?.id,
-            runtimeContext: async () =>
-              runtimeContext ??
-              runtimeContextForRecord(
-                (await endpointRecord(endpoint.id)) ??
-                  (() => {
-                    throw new Error("Chat endpoint is unavailable");
-                  })(),
-              ),
+            userId: message.author.userId,
+            runtimeContext: unauthorizedReplyRuntimeContext,
           });
         }
         return;

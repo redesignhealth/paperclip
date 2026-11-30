@@ -5,7 +5,7 @@ import type { createProviderEffects, ProviderEffectTarget } from "../provider-ef
 import type { EndpointRecord, EndpointRow, LifecycleRuntimeFence } from "../runtime-types.js";
 
 export function slackUnauthorizedReplyText(agentName: string): string {
-  const name = agentName.replace(/[<>&]/g, "").trim();
+  const name = agentName.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").trim();
   return `Message not actioned. You are not authorized to assign tasks to ${name}`;
 }
 
@@ -44,15 +44,17 @@ type SlackUnauthorizedReplyOptions = {
 export function createSlackUnauthorizedReply(options: SlackUnauthorizedReplyOptions) {
   async function replyToUnauthorizedSender(input: {
     endpoint: EndpointRow;
-    thread: Pick<Thread, "id"> & ProviderEffectTarget;
+    thread: Pick<Thread, "id" | "isDM"> & ProviderEffectTarget;
+    userId: string;
     deliveryId: string;
     resourceId?: string | null;
     runtimeContext: () => Promise<LifecycleRuntimeFence>;
   }): Promise<void> {
     try {
       const record = await options.endpointRecord(input.endpoint.id);
-      const agentName = record?.assignedAgentName?.replace(/[<>&]/g, "").trim();
+      const agentName = record?.assignedAgentName?.trim();
       if (!agentName) return;
+      const text = slackUnauthorizedReplyText(agentName);
       const runtimeContext = await input.runtimeContext();
       const effect = await options.db.transaction((tx) =>
         options.stageProviderEffect(tx, {
@@ -60,10 +62,12 @@ export function createSlackUnauthorizedReply(options: SlackUnauthorizedReplyOpti
           providerActionId: slackUnauthorizedReplyActionId(input.deliveryId),
           payload: {
             version: 1,
-            effect: "thread_message",
+            effect: "ephemeral_message",
             authorizationMode: "safe_notice",
             threadId: input.thread.id,
-            text: slackUnauthorizedReplyText(agentName),
+            userId: input.userId,
+            text,
+            ...(input.thread.isDM ? { fallbackText: text } : {}),
             settleDelivery: false,
             ...(input.resourceId ? { resourceId: input.resourceId } : {}),
           },
