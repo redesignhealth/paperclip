@@ -16,6 +16,16 @@ export function advertisedToolInputSchema(operationId: string, schema: ToolInput
   return { ...schema, required: schema.required.filter(name => name !== "idempotencyKey") };
 }
 
+/**
+ * Execution must match the advertised schema: setIssueTitleSchema defaults onlyIfProvisional to false, which would
+ * overwrite a user-chosen title when an agent merely forgot the field. Shared by every surface that runs the tool.
+ */
+export function assertOnlyIfProvisional(args: Record<string, unknown>) {
+  if (typeof args.onlyIfProvisional !== "boolean") {
+    throw badRequest("set_task_title requires onlyIfProvisional: pass true to name a provisional title without overwriting a user's title, or false for an intentional rename");
+  }
+}
+
 export function projectToolDefinitions(workMode: string, includeTask = false) {
   return CAPABILITY_SEMANTIC_TOOL_CATALOG.filter(tool =>
     (PROJECT_TOOL_NAMES.includes(tool.operationId) || includeTask && ["create_task", "set_task_title"].includes(tool.operationId))
@@ -40,11 +50,7 @@ export async function callProjectTool(input: {
     path = `/issues/${input.issueId}/title`;
     // No derived key: without one the route is naturally idempotent (a repeat is changed:false), while a derived
     // receipt key would replay a stale result after a user edit or an A -> B -> A rename within one run.
-    // Execution must match the advertised schema: the schema defaults onlyIfProvisional to false, which would
-    // overwrite a user-chosen title when an agent merely forgot the field.
-    if (typeof args.onlyIfProvisional !== "boolean") {
-      throw badRequest("set_task_title requires onlyIfProvisional: pass true to name a provisional title without overwriting a user's title, or false for an intentional rename");
-    }
+    assertOnlyIfProvisional(args);
     body = setIssueTitleSchema.parse(args);
   } else if (input.name === "list_project_repositories") path = `/companies/${input.companyId}/project-repositories`;
   else if (page) {

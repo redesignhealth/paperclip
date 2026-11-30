@@ -3,11 +3,11 @@ const description = "Set a concise, descriptive title for the active task. When 
 const inputSchema = {
   type: "object",
   properties: {
-    idempotencyKey: { type: "string", minLength: 1, maxLength: 240, description: "Optional. Reuse the same key only when retrying the identical call." },
+    idempotencyKey: { type: "string", minLength: 1, maxLength: 240, description: "Reuse this key on retries." },
     title: { type: "string", minLength: 1, maxLength: 240, description: "Short title describing the requested outcome." },
     onlyIfProvisional: { type: "boolean", description: "True for automatic initial naming; preserves any title already chosen by a user or agent." },
   },
-  required: ["title", "onlyIfProvisional"],
+  required: ["idempotencyKey", "title", "onlyIfProvisional"],
   additionalProperties: false,
 } as const;
 
@@ -17,14 +17,14 @@ export const setTaskTitleAction = {
     operationId: "set_task_title", surfaces: ["live"], placement: "optional_agent_tool",
     optionalGroup: "discovery", requiredClaims: [],
     taskModes: ["standard", "ask", "planning", "skill_test"],
-    sideEffectClass: "task_write", idempotency: "recommended", disabledByDefault: false,
+    sideEffectClass: "task_write", idempotency: "required", disabledByDefault: false,
     realBindingStatus: "live_codex", realServiceBinding: "setIssueTitle",
     prpEvidence: "Run-bound title update and transactional activity record.",
     prpBindingStatus: "bound", legacyAliases: [],
   },
   documentation: { title: "Set task title", description, note: null },
   examples: {
-    call: { operationId: "set_task_title", input: { title: "Fix sign-in redirect", onlyIfProvisional: true } },
+    call: { operationId: "set_task_title", input: { idempotencyKey: "initial-title", title: "Fix sign-in redirect", onlyIfProvisional: true } },
     scenarioCall: null,
     success: { ok: true, operationId: "set_task_title", result: { id: "task-1", title: "Fix sign-in redirect", titleNeedsGeneration: false, changed: true } },
   },

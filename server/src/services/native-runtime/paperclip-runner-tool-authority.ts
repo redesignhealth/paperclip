@@ -32,7 +32,7 @@ import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "..
 import { buildLowTrustSourceTrust, isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillTool } from "../skill-tools.js";
-import { advertisedToolInputSchema, callProjectTool } from "../project-tools.js";
+import { advertisedToolInputSchema, assertOnlyIfProvisional, callProjectTool } from "../project-tools.js";
 import { isConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -1778,11 +1778,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #setTaskTitle(input: Record<string, unknown>, callId: string): Promise<unknown> {
-    // Match the advertised schema: the schema defaults onlyIfProvisional to false, which would overwrite a
-    // user-chosen title when an agent merely forgot the field.
-    if (typeof input.onlyIfProvisional !== "boolean") {
-      throw badRequest("set_task_title requires onlyIfProvisional: pass true to name a provisional title without overwriting a user's title, or false for an intentional rename");
-    }
+    assertOnlyIfProvisional(input);
     const parsed = setIssueTitleSchema.parse(input);
     // The key is optional for agents, but native calls carry a stable call id: derive the key from it so a replayed
     // call still hits the receipt. Distinct calls have distinct ids, so this cannot replay a stale result.
