@@ -67,8 +67,40 @@ the machine gate is live.
   commits, no mechanical lines) passes `argus-gate` without a review, provided no ordinary Argus round exists for that
   head: a `BLOCKING` or unfinished ordinary round still decides. `ci-aggregate` still applies.
 
+- **Upstream scan (TECH-9829).** A cheap, no-model check over everything the sync PR brings in: the diff from fork master's
+  base (the chain's base) to the head, not only our resolution diff. In `verify-sync`, after the shape check, `gate-scan`
+  (`upstream-sync/lib/syncscan.mjs`) reads the same scratch repo's objects (no checkout, no binary, nothing executed) and matches
+  the ADDED lines against a few high-precision rules: committed secrets (private keys, AWS, GitHub, Slack, Stripe, Anthropic,
+  Google and npm tokens), risky GitHub Actions changes (`pull_request_target` with a checkout of the PR head, untrusted event
+  text in a `run:` line, a non-first-party action not pinned by SHA, `permissions: write-all`), `curl | sh` in workflows,
+  Dockerfiles and shell scripts, and `preinstall`/`install`/`postinstall` scripts in `package.json`. It also lists the
+  sensitive paths the range changed: the factory auto-merge hold list (`HOLD_PATH_PATTERNS` in
+  `factory-merge-eligibility.mjs`, the one source of truth: `.github/`, Dockerfiles and `docker/`, auth and secrets code,
+  migrations, release files, lockfiles, env files) plus install scripts and network egress code. Only a head `gate-verify`
+  judged to be a sync PR is scanned; an ordinary PR skips the step and gets no check.
+  The result crosses to the privileged job only as strictly validated JSON (`sync_scan.py`: fixed states, bounded integers,
+  slug rule ids; a file name outside a plain-character set is replaced by a masked id, so a hostile name cannot alter the
+  summary), and a separate `gate` step publishes it as the `sync-scan` check on the head, with the App token, whatever
+  `argus-gate` and `ci-aggregate` concluded and without influencing either. `success` means nothing was flagged; `failure`
+  means at least one file was flagged (the summary names each file, line and rule, and the sensitive paths); an unavailable
+  scan stays in progress, never success. **The path a flagged file takes:** today it goes to a person, who reads the
+  summary and the file; routing flagged files to Argus as part of the supplied diff is not built (a later change).
+  The Argus precheck scanners were not reused: they wrap seven external binaries (trivy, zizmor, squawk, actionlint, eslint,
+  semgrep, checkov), need a worktree on disk and fail open, which a merge gate cannot rest on.
+  **`sync-scan` is not a required check.** It is advisory until its run time is measured on a real day of upstream and the
+  owner decides; the decision is to require it before the unattended schedule turns on, not before the first hand-run
+  steps. To make it required a later change must: add `sync-scan` to the required checks of the master ruleset
+  (`.github/rulesets/`, bound to the gate App id 5166579); make `sync-scan` also publish for ordinary PRs (a required check
+  that never appears blocks every non-sync PR), for example a `success` "not a sync PR" run; make a missing check for a sync
+  head (fetch failure) hold the PR rather than pass; decide whether `unavailable` should conclude `failure`; and tell
+  `factory-merge-eligibility.mjs` and `docs/merge-policy.md` accordingly.
+
 What this does not cover:
 
+- The scan above catches accidents and known-bad patterns only. It does not catch a deliberate backdoor, obfuscated or
+  encoded payloads, a malicious but ordinary-looking change, logic bugs or vulnerable dependencies (dependency review
+  runs on every PR in `commitperclip-review.yml` and covers sync PRs; it is not duplicated). It reads added lines of text
+  files only, so a secret in a binary file is not seen, and secrets in test fixtures are flagged like any other.
 - Clean upstream code is unreviewed by design, including clean upstream changes under `.github/`.
 - Registered generated files: a sync PR whose merge settles one cannot pass by the sync paths until the
   `verify-generated` check runs in CI and is bound to the gate (see above). Content that is exactly git's automatic merge is clean

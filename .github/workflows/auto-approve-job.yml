@@ -18,6 +18,8 @@ name: Auto Approve Job
 #   name, not any ref but the fetched ones). Only a strictly validated result crosses to the gate: state, head sha,
 #   `sha256:<hex>` digest, empty flag, mechanical_ok flag and its fixed reason code (scripts/sync_gate.py). Any failure there yields `unavailable`, which the gate
 #   reads as "no sync approval possible"; ordinary PRs are judged exactly as before.
+#   TECH-9829 adds the no-model `sync-scan` over the upstream content of a sync PR (steps `scan` / `scanverdict`, output `scan`,
+#   validated by scripts/sync_scan.py); advisory, it changes nothing the gate concludes.
 # - gate: privileged. Installs pinned PyYAML in an isolated runner venv BEFORE credential loading, assumes
 #   the AWS role, reads the App private key from SSM (fixed name), mints a token scoped to this repository
 #   with checks: write + pull-requests: write, and runs gate_run.py.
@@ -105,6 +107,7 @@ jobs:
       contents: read
     outputs:
       sync: ${{ steps.verdict.outputs.sync }}
+      scan: ${{ steps.scanverdict.outputs.scan }}
     steps:
       - name: Require the default branch of paperclip
         env:
@@ -163,6 +166,34 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
           SYNC_RESULT_FILE: ${{ runner.temp }}/sync-result.json
         run: python3 .github/scripts/sync_gate.py
+
+      # TECH-9829: the no-model scan of everything the sync PR brings in. Same scratch repo, same trusted scripts, no
+      # credentials. Advisory: a failure here never changes `sync` above or anything the gate concludes.
+      - name: Scan the upstream content of a sync PR (no model; trusted script, scratch repo, no credentials)
+        id: scan
+        if: steps.judge.outcome == 'success'
+        continue-on-error: true
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
+          SCRATCH: ${{ runner.temp }}/sync-scratch/repo
+          SYNC_RESULT_FILE: ${{ runner.temp }}/sync-result.json
+          SCAN_RESULT_FILE: ${{ runner.temp }}/sync-scan-result.json
+        run: |
+          set -euo pipefail
+          rm -f "$SCAN_RESULT_FILE"
+          # Only a head the judge called a sync PR is scanned; an ordinary PR pays nothing here.
+          grep -q '"state":"sync"' "$SYNC_RESULT_FILE" || exit 0
+          cd "$SCRATCH"
+          node "$GITHUB_WORKSPACE/.github/scripts/upstream-sync/cli.mjs" gate-scan --head "$EXPECTED_HEAD_SHA" --sync-result "$SYNC_RESULT_FILE" > "$SCAN_RESULT_FILE"
+
+      - name: Validate the scan result and publish it as the job output
+        id: scanverdict
+        if: always()
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
+          SYNC_RESULT_FILE: ${{ runner.temp }}/sync-result.json
+          SCAN_RESULT_FILE: ${{ runner.temp }}/sync-scan-result.json
+        run: python3 .github/scripts/sync_scan.py validate
 
   gate:
     needs: [classify, verify-sync]
@@ -248,3 +279,17 @@ jobs:
           # Validated again, strictly, by gate_run.py (sync_gate.parse) and bound to EXPECTED_HEAD_SHA.
           SYNC_SHAPE: ${{ needs.verify-sync.outputs.sync }}
         run: '"$RUNNER_TEMP/gate-venv/bin/python" .github/scripts/gate_run.py'
+
+      # TECH-9829: publish the `sync-scan` check for a sync PR. A separate step and module on purpose: it runs whatever the
+      # step above concluded, can never change what argus-gate or ci-aggregate conclude, and never fails the job. The
+      # check is advisory; it is not a required check (docs/merge-policy.md).
+      - name: Publish the sync-scan check (advisory)
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          PR_NUMBER: ${{ inputs.prNumber }}
+          EXPECTED_HEAD_SHA: ${{ needs.classify.outputs.head_sha }}
+          # Validated again, strictly, by sync_scan.py and bound to EXPECTED_HEAD_SHA.
+          SCAN: ${{ needs.verify-sync.outputs.scan }}
+        run: python3 .github/scripts/sync_scan.py publish
