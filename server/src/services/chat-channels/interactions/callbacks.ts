@@ -39,6 +39,7 @@ import type {
   ChatProvider,
   SafeChatPublicationPayload,
 } from "@paperclipai/shared";
+import { isReservedInteractiveId } from "@paperclipai/shared";
 
 import {
   readTelegramCallbackProvenance,
@@ -547,6 +548,17 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     event: ChatSdkCallbackEvent<ActionEvent>,
     runtimeContext: RuntimeContext,
   ) {
+    // Reserved approval-card namespace (TECH-11296): only a server-created card
+    // may own such an action. No server cards exist yet, so every action in the
+    // namespace is ignored. The approval-card work adds its own recognised
+    // cards ahead of this check.
+    if (isReservedInteractiveId(event.event.actionId)) {
+      logger.warn(
+        { endpointId: event.endpointId, provider: event.provider },
+        "ignored chat action in the reserved board proposal namespace with no server-created card",
+      );
+      return;
+    }
     const record = await runtimeCallbackRecord(
       event.endpointId,
       runtimeContext,

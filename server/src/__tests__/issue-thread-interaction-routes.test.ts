@@ -1414,6 +1414,31 @@ describe("issue thread interaction routes", () => {
     expect(mockInteractionService.create).not.toHaveBeenCalled();
   });
 
+  it("denies an agent token creating a boardProposal interaction (TECH-11296)", async () => {
+    const app = await createApp({ type: "agent", agentId: ASSIGNEE_AGENT_ID, companyId: "company-1", runId: RUN_2 });
+
+    const res = await request(app)
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
+      .send({ kind: "boardProposal", payload: { version: 1, prompt: "Approve?" } });
+
+    expect(res.status).toBe(403);
+    expect(mockInteractionService.create).not.toHaveBeenCalled();
+  });
+
+  it("denies an agent interaction that uses the reserved board proposal action namespace", async () => {
+    const app = await createApp({ type: "agent", agentId: ASSIGNEE_AGENT_ID, companyId: "company-1", runId: RUN_2 });
+
+    const res = await request(app)
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
+      .send({
+        kind: "request_confirmation",
+        payload: { version: 1, prompt: "Approve?", acceptLabel: "paperclip.board_proposal.approve" },
+      });
+
+    expect(res.status).toBe(403);
+    expect(mockInteractionService.create).not.toHaveBeenCalled();
+  });
+
   it("rejects client-supplied secret-proposal metadata on interaction creation", async () => {
     const app = await createApp();
 
