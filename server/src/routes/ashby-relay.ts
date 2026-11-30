@@ -45,8 +45,8 @@ export const DEFAULT_ASHBY_RELAY_FALLBACK_COMPANIES = [
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Host upstream deadline is 25 s, leaving a proven 5,000 ms margin before the bridge's
- * 30 s default timeout (DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS).
+ * Host upstream deadline is 25 s, leaving a proven margin of at least 5,000 ms before the bridge's
+ * 45 s default response timeout (DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS).
  */
 export const ASHBY_RELAY_DEADLINE_MS = 25_000;
 /** Byte cap under the bridge limit (~10 MB). */

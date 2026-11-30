@@ -103,7 +103,7 @@ const BASE = "/api/ashby-relay";
 
 describe("ashby relay (TECH-9966)", () => {
   it("proves upstream deadline has a safe margin before bridge default timeout", () => {
-    expect(DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS).toBe(30_000);
+    expect(DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS).toBe(45_000);
     expect(ASHBY_RELAY_DEADLINE_MS).toBe(25_000);
     expect(DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS - ASHBY_RELAY_DEADLINE_MS).toBeGreaterThanOrEqual(5_000);
   });
