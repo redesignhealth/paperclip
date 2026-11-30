@@ -94,6 +94,12 @@ import {
   type RunProcessResult,
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
+import {
+  classifyBridgeForwardError,
+  isBridgeCallerAbort,
+  isBridgeInfrastructureStatus,
+  reportBridgeInfrastructureFailure,
+} from "./bridge-infrastructure-failure.js";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import {
@@ -4559,7 +4565,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
   // token replacement and the run attribution stay in one place for both the
   // file bridge and the duplex broker. The sandbox request carries only the
   // bridge token; the real agent token never leaves the host.
-  const forwardBridgeRequest = async (
+  const forwardBridgeRequestUninstrumented = async (
     request: {
       method: string;
       path: string;
@@ -4699,6 +4705,43 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       headers: buildBridgeResponseHeaders(response),
       body: responseBody,
     };
+  };
+
+  // Report infrastructure failures of a forwarded callback to the host's per-run
+  // listener, then return or rethrow unchanged. Only the bridge's own forward
+  // timeout, a transport error, or a 5xx counts. The file bridge worker aborts the
+  // handler with a BridgeDeadlineAbortError when its route deadline, request
+  // timeout, or watchdog fires, so that abort is a timeout and is reported. A
+  // caller cancellation (a closed HTTP/2 stream) is not a failure of the Paperclip
+  // server, and neither is host-side bridge capacity pressure
+  // (`BridgeProcessCapacityError` is the bridge process's own memory ceiling,
+  // not the API being overloaded), so neither is reported.
+  const forwardBridgeRequest: typeof forwardBridgeRequestUninstrumented = async (request, signal, options) => {
+    try {
+      const response = await forwardBridgeRequestUninstrumented(request, signal, options);
+      if (isBridgeInfrastructureStatus(response.status) && !isBridgeCallerAbort(signal)) {
+        reportBridgeInfrastructureFailure(input.runId, {
+          kind: "http_5xx",
+          status: response.status,
+          method: request.method,
+          path: request.path,
+          message: `Paperclip callback returned HTTP ${response.status}`,
+        });
+      }
+      return response;
+    } catch (error) {
+      const kind = classifyBridgeForwardError(error, signal, (e) => e instanceof BridgeProcessCapacityError);
+      if (kind) {
+        reportBridgeInfrastructureFailure(input.runId, {
+          kind,
+          status: null,
+          method: request.method,
+          path: request.path,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      throw error;
+    }
   };
 
   // Two strict gates guard the duplex transport. Select duplex only when the

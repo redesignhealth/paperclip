@@ -1,4 +1,5 @@
 import { execFile as execFileCallback } from "node:child_process";
+import { BridgeDeadlineAbortError } from "./bridge-infrastructure-failure.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -211,6 +212,7 @@ describe("sandbox callback bridge route policies", () => {
 
   it("aborts a route handler at its own deadline with a non-retryable 504, and leaves other routes alone", async () => {
     vi.useFakeTimers();
+    let abortReason: unknown;
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const queue = createMemoryQueue();
     const route: SandboxCallbackBridgeRoutePolicy = { method: "POST", path: /^\/mcp\/call$/, deadlineMs: 5_000 };
@@ -223,7 +225,10 @@ describe("sandbox callback bridge route policies", () => {
       handleRequest: async (request, options) => {
         if (request.path !== "/mcp/call") return { status: 200, body: "ok" };
         await new Promise<void>((_resolve, reject) => {
-          options!.signal.addEventListener("abort", () => reject(options!.signal.reason), { once: true });
+          options!.signal.addEventListener("abort", () => {
+            abortReason = options!.signal.reason;
+            reject(options!.signal.reason);
+          }, { once: true });
         });
         return { status: 200 };
       },
@@ -241,6 +246,8 @@ describe("sandbox callback bridge route policies", () => {
     expect(response).toMatchObject({ status: 504, headers: { "x-paperclip-bridge-outcome": "indeterminate" } });
     expect(JSON.parse(response!.body)).toMatchObject({ retryable: false, outcome: "indeterminate" });
     expect(queue.requestPending("call")).toBe(false);
+    // The deadline abort is marked, so the host reports it as an infrastructure timeout, not a caller cancel.
+    expect(abortReason).toBeInstanceOf(BridgeDeadlineAbortError);
     await stopAndAdvance(worker);
   });
 

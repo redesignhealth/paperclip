@@ -176,6 +176,10 @@ import {
   type ToolRuntimeSlotView,
 } from "./tool-runtime-supervisor.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
+import {
+  isInfrastructureFailureStatus,
+  recordInfrastructureToolFailure,
+} from "./recovery/infrastructure-tool-failures.js";
 import { unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import {
@@ -386,6 +390,31 @@ export class ToolGatewayHttpError extends Error {
   ) {
     super(message);
   }
+}
+
+const PAPERCLIP_SERVED_PROVIDER_TYPES: ReadonlySet<ToolGatewayProviderType> = new Set([
+  "paperclip_self",
+  "paperclip_plugin",
+  "paperclip_virtual",
+]);
+
+/**
+ * Whether a failed tool call is a failure of Paperclip's own infrastructure:
+ * a tool Paperclip serves itself (not an external MCP/REST provider such as
+ * Composio, nor a chat bridge to a third party) failing with a gateway-raised
+ * 5xx. Untyped exceptions that the caller maps to 502, and content-validation
+ * errors, are not evidence of Paperclip being overloaded.
+ */
+export function isPaperclipInfrastructureToolFailure(input: {
+  providerType: ToolGatewayProviderType;
+  status: number;
+  error: unknown;
+}) {
+  return (
+    PAPERCLIP_SERVED_PROVIDER_TYPES.has(input.providerType) &&
+    isInfrastructureFailureStatus(input.status) &&
+    input.error instanceof ToolGatewayHttpError
+  );
 }
 
 /** Repeated discovery rows are one tool; conflicting bindings stay ambiguous. */
@@ -12422,6 +12451,24 @@ export function createToolGatewayService(
               errorMessage: message,
             });
           }
+        }
+        if (
+          isPaperclipInfrastructureToolFailure({
+            providerType: tool.providerType,
+            status,
+            error: normalizedError,
+          })
+        ) {
+          await recordInfrastructureToolFailure(db, {
+            companyId: session.companyId,
+            runId: session.runId,
+            agentId: session.agentId,
+            source: "tool_gateway",
+            kind: status === 504 ? "timeout" : "http_5xx",
+            status,
+            target: tool.name,
+            message,
+          });
         }
         await writeToolCallEvent({
           invocationId,
