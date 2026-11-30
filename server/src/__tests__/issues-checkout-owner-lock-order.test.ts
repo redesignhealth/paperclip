@@ -199,7 +199,12 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner lock order against fo
     // The ownership check now takes the issue row first, then asks for the run
     // row the paused insert still holds a key-share lock on.
     const ownership = settle(svc.assertCheckoutOwner(issueId, agentId, runId));
-    await Promise.race([ownership, waitFor("the ownership check to block or finish", ownershipIsBlockedOnALock)]);
+    // The wait stops as soon as the ownership check settles, so it never keeps polling (and then rejects) after the test.
+    let ownershipSettled = false;
+    void ownership.then(() => {
+      ownershipSettled = true;
+    });
+    await waitFor("the ownership check to block or finish", async () => ownershipSettled || (await ownershipIsBlockedOnALock()));
 
     releasePause();
     await pauseHeld;
@@ -236,7 +241,12 @@ describeEmbeddedPostgres("issueService.assertCheckoutOwner lock order against fo
     await firstUpdate;
 
     const ownership = settle(svc.assertCheckoutOwner(issueId, agentId, runId));
-    await Promise.race([ownership, waitFor("the ownership check to block or finish", ownershipIsBlockedOnALock)]);
+    // The wait stops as soon as the ownership check settles, so it never keeps polling (and then rejects) after the test.
+    let ownershipSettled = false;
+    void ownership.then(() => {
+      ownershipSettled = true;
+    });
+    await waitFor("the ownership check to block or finish", async () => ownershipSettled || (await ownershipIsBlockedOnALock()));
 
     releaseWriter();
     const [writerResult, ownershipResult] = await Promise.all([writer, ownership]);
