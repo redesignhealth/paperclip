@@ -297,7 +297,8 @@ export function getMergeConfirmationPullRequestReferences(
   if (
     !payload ||
     payload.toolAction !== undefined ||
-    payload.secretProposal !== undefined
+    payload.secretProposal !== undefined ||
+    payload.boardProposal !== undefined
   )
     return [];
 
@@ -411,6 +412,7 @@ export function resolveInteractionPolicy(args: {
   governance: InteractionResolverGovernance;
   hasToolAction: boolean;
   hasSecretProposal?: boolean;
+  hasBoardProposal?: boolean;
 }) {
   const kindGovernance = args.governance[args.kind];
   const requestedPolicyInput =
@@ -425,7 +427,7 @@ export function resolveInteractionPolicy(args: {
   let effectiveResolverPolicy = requestedResolverPolicy;
   let effectiveResolverPolicySource: IssueThreadInteractionEffectiveResolverPolicySource =
     "requested";
-  if (args.hasToolAction || args.hasSecretProposal) {
+  if (args.hasToolAction || args.hasSecretProposal || args.hasBoardProposal) {
     effectiveResolverPolicy = "human_only";
     effectiveResolverPolicySource = "governed_action";
   } else if (kindGovernance?.cap) {
@@ -479,7 +481,9 @@ function assertInteractionResolutionAllowed(
       (("toolAction" in current.payload &&
         current.payload.toolAction !== undefined) ||
         ("secretProposal" in current.payload &&
-          current.payload.secretProposal !== undefined)),
+          current.payload.secretProposal !== undefined) ||
+        ("boardProposal" in current.payload &&
+          current.payload.boardProposal !== undefined)),
   });
 }
 
@@ -840,7 +844,7 @@ function shouldReturnAcceptedConfirmationToCreatorAgent(args: {
 
 function shouldSupersedeInteractionOnUserComment(interaction: UserCommentSupersedableInteraction) {
   if (interaction.kind === "connection_intent") return false;
-  if (interaction.kind === "request_confirmation" && interaction.payload.toolAction) return false;
+  if (interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.boardProposal)) return false;
   return interaction.payload.supersedeOnUserComment === true;
 }
 
@@ -3421,6 +3425,9 @@ export function issueThreadInteractionService(
         hasSecretProposal:
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
+        hasBoardProposal:
+          data.kind === "request_confirmation" &&
+          data.payload.boardProposal !== undefined,
       });
       const normalizedData = {
         ...data,
@@ -3453,6 +3460,14 @@ export function issueThreadInteractionService(
         ) {
           throw unprocessable(
             "Secret-proposal confirmations cannot be addressed to agents",
+          );
+        }
+        if (
+          normalizedData.kind === "request_confirmation" &&
+          normalizedData.payload.boardProposal !== undefined
+        ) {
+          throw unprocessable(
+            "Board-proposal confirmations cannot be addressed to agents",
           );
         }
         const addressee = await db
@@ -3730,7 +3745,8 @@ export function issueThreadInteractionService(
             options.supersedePendingSiblingInteractions !== false &&
             ((data.kind === "request_confirmation" &&
               data.payload.toolAction === undefined &&
-              data.payload.secretProposal === undefined) ||
+              data.payload.secretProposal === undefined &&
+              data.payload.boardProposal === undefined) ||
               (data.kind === "ask_user_questions" && (!issueRow.conversationAgentId || !issueRow.conversationUserId)));
           if (!actor.agentId || !canSupersedeSiblingCards) {
             await enqueueIssueInteractionChatPublications(
@@ -3763,7 +3779,8 @@ export function issueThreadInteractionService(
                 eq(issueThreadInteractions.createdByAgentId, actor.agentId),
                 eq(issueThreadInteractions.status, "pending"),
                 ne(issueThreadInteractions.id, row.id),
-
+                // A board-proposal card belongs to the board's proposal, not to the agent's next question.
+                sql`not (${issueThreadInteractions.payload} ? 'boardProposal')`,
               ),
             )
             .returning();

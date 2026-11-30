@@ -20,6 +20,7 @@
  */
 import {
   COMMS_BOARD_ADMIN_TOKEN_ENV,
+  COMMS_BOARD_DECISION_TOKEN_ENV,
   COMMS_BOARD_MCP_URL_ENV,
   COMMS_BOARD_OWNERSHIP_API_TOKEN_ENV,
   COMMS_BOARD_OWNERSHIP_API_URL_ENV,
@@ -28,6 +29,7 @@ import {
 // Canonical names live in @paperclipai/shared so the CLI `.env` preload reserves exactly these keys.
 export {
   COMMS_BOARD_ADMIN_TOKEN_ENV,
+  COMMS_BOARD_DECISION_TOKEN_ENV,
   COMMS_BOARD_MCP_URL_ENV,
   COMMS_BOARD_OWNERSHIP_API_TOKEN_ENV,
   COMMS_BOARD_OWNERSHIP_API_URL_ENV,
@@ -39,6 +41,8 @@ export interface CommsBoardProvisionerSnapshot {
   readonly boardAdminToken: string | null;
   readonly ownershipApiUrl: string | null;
   readonly ownershipApiToken: string | null;
+  /** Optional; only the board proposal cards use it. Its absence never changes `configured`. */
+  readonly boardDecisionToken: string | null;
 }
 
 const EMPTY_SNAPSHOT: CommsBoardProvisionerSnapshot = Object.freeze({
@@ -46,6 +50,7 @@ const EMPTY_SNAPSHOT: CommsBoardProvisionerSnapshot = Object.freeze({
   boardAdminToken: null,
   ownershipApiUrl: null,
   ownershipApiToken: null,
+  boardDecisionToken: null,
 });
 
 function readTrimmed(env: NodeJS.ProcessEnv, key: string): string | null {
@@ -62,6 +67,7 @@ export function snapshotFromEnv(env: NodeJS.ProcessEnv): CommsBoardProvisionerSn
     boardAdminToken: readTrimmed(env, COMMS_BOARD_ADMIN_TOKEN_ENV),
     ownershipApiUrl: readTrimmed(env, COMMS_BOARD_OWNERSHIP_API_URL_ENV),
     ownershipApiToken: readTrimmed(env, COMMS_BOARD_OWNERSHIP_API_TOKEN_ENV),
+    boardDecisionToken: readTrimmed(env, COMMS_BOARD_DECISION_TOKEN_ENV),
   });
 }
 
@@ -83,6 +89,7 @@ export function captureAndScrubCommsBoardProvisionerCredentials(
   }
   delete env[COMMS_BOARD_ADMIN_TOKEN_ENV];
   delete env[COMMS_BOARD_OWNERSHIP_API_TOKEN_ENV];
+  delete env[COMMS_BOARD_DECISION_TOKEN_ENV];
   return {
     configured:
       captured.boardMcpUrl !== null &&

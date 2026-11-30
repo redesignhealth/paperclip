@@ -1612,6 +1612,27 @@ export const requestConfirmationSecretProposalPayloadSchema = z.object({
   expiresAt: z.string().datetime({ offset: true }),
 });
 
+export const requestConfirmationBoardProposalPayloadSchema = z.object({
+  version: z.literal(1),
+  proposalId: z.string().trim().min(1).max(200),
+  kind: z.string().trim().min(1).max(100),
+  title: z.string().trim().min(1).max(500),
+  preview: z.string().max(1000),
+  contentDigest: z.string().trim().min(1).max(200),
+  viewUrl: z.string().url().max(2000).nullable(),
+  ownerUserId: z.string().max(200).nullable(),
+  contentChanged: z.boolean().optional(),
+});
+
+export const requestConfirmationBoardProposalResultSchema = z.object({
+  version: z.literal(1),
+  decision: z.enum(["approve", "reject"]).nullable(),
+  decidedByUserId: z.string().max(200).nullable(),
+  decidedElsewhere: z.boolean(),
+  boardStatus: z.string().max(100),
+  decidedAt: z.string().datetime({ offset: true }).nullable(),
+});
+
 export const requestConfirmationPayloadSchema = z.object({
   version: z.literal(1),
   prompt: z.string().trim().min(1).max(1000),
@@ -1632,6 +1653,7 @@ export const requestConfirmationPayloadSchema = z.object({
   target: requestConfirmationTargetSchema.nullable().optional(),
   toolAction: requestConfirmationToolActionPayloadSchema.optional(),
   secretProposal: requestConfirmationSecretProposalPayloadSchema.optional(),
+  boardProposal: requestConfirmationBoardProposalPayloadSchema.optional(),
 });
 
 export const requestCheckboxConfirmationOptionSchema = z.object({
@@ -1797,6 +1819,7 @@ export const requestConfirmationResultSchema = z.object({
   resumeFailure: requestConfirmationResumeFailureSchema.nullable().optional(),
   toolAction: requestConfirmationToolActionResultSchema.optional(),
   secretProposal: requestConfirmationSecretProposalResultSchema.optional(),
+  boardProposal: requestConfirmationBoardProposalResultSchema.optional(),
 });
 
 export const requestCheckboxConfirmationResultSchema =

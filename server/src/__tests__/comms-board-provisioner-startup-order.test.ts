@@ -160,7 +160,7 @@ describe("comms-board provisioner credential startup capture order (TECH-7228)",
     };
   }
 
-  const NO_SETTINGS = { boardMcpUrl: null, boardAdminToken: null, ownershipApiUrl: null, ownershipApiToken: null };
+  const NO_SETTINGS = { boardMcpUrl: null, boardAdminToken: null, ownershipApiUrl: null, ownershipApiToken: null, boardDecisionToken: null };
 
   function expectNoTokensAnywhere(result: ReturnType<typeof runCliPreload>) {
     for (const key of TOKEN_KEYS) {
@@ -193,6 +193,7 @@ describe("comms-board provisioner credential startup capture order (TECH-7228)",
       boardAdminToken: DEPLOY.PAPERCLIP_COMMS_BOARD_ADMIN_TOKEN,
       ownershipApiUrl: DEPLOY.PAPERCLIP_COMMS_BOARD_OWNERSHIP_API_URL,
       ownershipApiToken: DEPLOY.PAPERCLIP_COMMS_BOARD_OWNERSHIP_API_TOKEN,
+      boardDecisionToken: null,
     });
     for (const key of TOKEN_KEYS) {
       expect(result.parentCommsKeys).not.toContain(key);
@@ -202,7 +203,7 @@ describe("comms-board provisioner credential startup capture order (TECH-7228)",
 
   it("a token only the instance .env supplies is neither adopted nor left in the environment", () => {
     const result = run({ files: { instanceEnv: FILE, cwdEnv: "UNRELATED=1\n" }, env: {} });
-    expect(result.snapshot).toEqual({ boardMcpUrl: null, boardAdminToken: null, ownershipApiUrl: null, ownershipApiToken: null });
+    expect(result.snapshot).toEqual({ boardMcpUrl: null, boardAdminToken: null, ownershipApiUrl: null, ownershipApiToken: null, boardDecisionToken: null });
     for (const key of TOKEN_KEYS) {
       expect(result.parentCommsKeys).not.toContain(key);
       expect(result.childCommsKeys).not.toContain(key);
@@ -211,7 +212,7 @@ describe("comms-board provisioner credential startup capture order (TECH-7228)",
 
   it("a token only the working-directory .env supplies is neither adopted nor left in the environment", () => {
     const result = run({ files: { cwdEnv: FILE }, env: {} });
-    expect(result.snapshot).toEqual({ boardMcpUrl: null, boardAdminToken: null, ownershipApiUrl: null, ownershipApiToken: null });
+    expect(result.snapshot).toEqual({ boardMcpUrl: null, boardAdminToken: null, ownershipApiUrl: null, ownershipApiToken: null, boardDecisionToken: null });
     for (const key of TOKEN_KEYS) {
       expect(result.parentCommsKeys).not.toContain(key);
       expect(result.childCommsKeys).not.toContain(key);
@@ -253,6 +254,7 @@ describe("comms-board provisioner credential startup capture order (TECH-7228)",
       boardAdminToken: DEPLOY.PAPERCLIP_COMMS_BOARD_ADMIN_TOKEN,
       ownershipApiUrl: DEPLOY.PAPERCLIP_COMMS_BOARD_OWNERSHIP_API_URL,
       ownershipApiToken: DEPLOY.PAPERCLIP_COMMS_BOARD_OWNERSHIP_API_TOKEN,
+      boardDecisionToken: null,
     });
     expect(result.resolved).toEqual({ ok: true });
     expect(result.finalSnapshot).toEqual(result.firstSnapshot);
@@ -274,6 +276,7 @@ describe("comms-board provisioner credential startup capture order (TECH-7228)",
       boardAdminToken: DEPLOY.PAPERCLIP_COMMS_BOARD_ADMIN_TOKEN,
       ownershipApiUrl: null,
       ownershipApiToken: DEPLOY.PAPERCLIP_COMMS_BOARD_OWNERSHIP_API_TOKEN,
+      boardDecisionToken: null,
     });
     // Without URLs the provisioner is not configured: it resolves to nothing it could send a token to.
     expect(result.resolved).toEqual({ ok: false, reason: "provisioner_not_configured" });

@@ -2759,6 +2759,13 @@
       "when": 1795978177413,
       "tag": "0395_heartbeat_runs_ctx_issue_created_id",
       "breakpoints": true
+    },
+    {
+      "idx": 396,
+      "version": "7",
+      "when": 1796049450513,
+      "tag": "0396_board_proposal_links",
+      "breakpoints": true
     }
   ]
 }
