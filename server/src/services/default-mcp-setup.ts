@@ -59,6 +59,7 @@ import {
   resolveCommsBoardProvisionerConfig,
   type FetchLike,
 } from "./comms-board-provisioner-client.js";
+import { syncCatalogCommsSub } from "./agent-catalog-archive.js";
 import {
   DEFAULT_MCP_LEASE_MS,
   DEFAULT_MCP_MAX_ATTEMPTS,
@@ -1312,6 +1313,8 @@ export const commsBoardIdentityHook: DefaultMcpSetupHook = async (input) => {
   // Secret stored: the rest is one local, idempotent, retryable transaction (no external call).
   try {
     await ensureDedicatedStage(input, templateName, binding, current.ownerUserId);
+    // Not awaited: the catalog sync is best effort and must not change or delay the setup result.
+    void syncCatalogCommsSub({ id: agentId, boardSub: binding?.boardSub }, { env: input.env, fetchImpl: input.fetchImpl });
     return { kind: "ready" };
   } catch (err) {
     if (err instanceof ClaimLostError) throw err;
