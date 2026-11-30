@@ -1,3 +1,7 @@
+import {
+  PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS,
+  PAPERCLIP_TOOL_MAX_TIMEOUT_MS,
+} from "@paperclipai/adapter-utils/sandbox-bridge-relay";
 import { badRequest } from "../errors.js";
 
 /**
@@ -267,7 +271,16 @@ export const RH_MCP_SERVICE_REVIEWED_TOOLS: readonly string[] = Object.freeze(
 );
 
 /** Hard ceiling for any per-call or per-tool gateway timeout (matches the gateway's per-call clamp). */
-export const MAX_TOOL_TIMEOUT_MS = 60_000;
+export const MAX_TOOL_TIMEOUT_MS = PAPERCLIP_TOOL_MAX_TIMEOUT_MS;
+/** Gateway default when neither the caller nor the tool spec sets a timeout (TECH-11275: 30 s, was 10 s). */
+export const DEFAULT_TOOL_TIMEOUT_MS = PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS;
+
+/** Error text for a Paperclip-served tool call that ran past its limit: the Paperclip server did not answer in time. */
+export function describeToolTimeout(toolName: string, limitMs: number): string {
+  return `The Paperclip server did not answer the "${toolName}" tool call within ${limitMs}ms. `
+    + "The Paperclip server was too slow or overloaded; this does not mean the tool's own service failed, "
+    + "and the call may or may not have completed.";
+}
 /** api-main (Lambda) can take 8-15 s on a cold start, so the Argus verbs get 30 s instead of the 10 s default. */
 export const ARGUS_REVIEW_TOOL_TIMEOUT_MS = 30_000;
 /** The async comps verbs are the same thin api-main wrappers as the Argus ones, so they get the same 30 s (TECH-8433). */

@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { sandboxBridgeMcpRelayPath, sanitizeMcpServerKey } from "@paperclipai/adapter-utils/sandbox-bridge-relay";
+import {
+  PAPERCLIP_TOOL_MAX_TIMEOUT_MS,
+  sandboxBridgeMcpRelayPath,
+  sanitizeMcpServerKey,
+} from "@paperclipai/adapter-utils/sandbox-bridge-relay";
 import {
   buildPiMcpConfig,
   buildPiMcpRelayRoutes,
+  PI_MCP_DEFAULT_REQUEST_TIMEOUT_MS,
+  PI_MCP_RELAY_DEADLINE_MARGIN_MS,
+  piMcpRequestTimeoutMs,
   resolvePiMcpAdapterPath,
   selectPiMcpRelayServers,
 } from "./mcp-config.js";
@@ -16,6 +23,18 @@ const server = (name: string, connectionId: string, allowedTools: string[] = ["a
 });
 
 describe("pi mcp-config", () => {
+  it("defaults the request timeout to 30 s, lets an explicit one win, and keeps the relay deadline above it", () => {
+    expect(PI_MCP_DEFAULT_REQUEST_TIMEOUT_MS).toBe(30_000);
+    expect(piMcpRequestTimeoutMs(server("A", "c1"))).toBe(30_000);
+    const explicit = { ...server("B", "c2"), requestTimeoutMs: PAPERCLIP_TOOL_MAX_TIMEOUT_MS };
+    expect(piMcpRequestTimeoutMs(explicit)).toBe(60_000);
+    const { relayServers } = selectPiMcpRelayServers([server("A", "c1"), explicit]);
+    expect(buildPiMcpRelayRoutes(relayServers).map((r) => r.deadlineMs)).toEqual([
+      30_000 + PI_MCP_RELAY_DEADLINE_MARGIN_MS,
+      60_000 + PI_MCP_RELAY_DEADLINE_MARGIN_MS,
+    ]);
+  });
+
   it("derives unique keys and fails closed on empty allowlists", () => {
     const { relayServers, skipped } = selectPiMcpRelayServers([
       server("Linear", "c1"),
@@ -37,7 +56,7 @@ describe("pi mcp-config", () => {
           headers: { Authorization: "Bearer ${PAPERCLIP_API_KEY}" },
           auth: false,
           lifecycle: "lazy",
-          requestTimeoutMs: 25_000,
+          requestTimeoutMs: 30_000,
           includeTools: ["x", "y"],
           exposeResources: false,
         },
@@ -52,7 +71,7 @@ describe("pi mcp-config", () => {
         path: "/paperclip-relay/mcp/argus",
         upstreamUrl: "https://paperclip.example/api/mcp/c1",
         token: "secret-token",
-        deadlineMs: 30_000,
+        deadlineMs: 35_000,
         label: "Argus",
       },
     ]);

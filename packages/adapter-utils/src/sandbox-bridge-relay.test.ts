@@ -3,6 +3,8 @@ import { BridgeProcessCapacityError } from "./http2-bridge-server.js";
 import {
   buildSandboxBridgeRelayGiveUp,
   createSandboxBridgeRelay,
+  PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS,
+  PAPERCLIP_TOOL_MAX_TIMEOUT_MS,
   sandboxBridgeRelayRouteRules,
   sandboxBridgeRelayRoutePolicies,
   SANDBOX_BRIDGE_RELAY_EXTRA_HEADERS,
@@ -12,6 +14,7 @@ import {
 import {
   authorizeSandboxCallbackBridgeRequestWithRoutes,
   buildSandboxCallbackBridgeEnv,
+  DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS,
   DEFAULT_SANDBOX_CALLBACK_BRIDGE_HEADER_ALLOWLIST,
   DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
   getSandboxCallbackBridgeServerSource,
@@ -30,6 +33,21 @@ const readBody = async (response: Response) => Buffer.from(await response.arrayB
 const toolCall = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "t" } });
 
 describe("sandbox bridge relay", () => {
+  it("defaults Paperclip-served tool calls to 30 s with a 60 s cap (TECH-11275)", () => {
+    expect(PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS).toBe(30_000);
+    expect(PAPERCLIP_TOOL_MAX_TIMEOUT_MS).toBe(60_000);
+  });
+
+  it("keeps tool timeout < relay deadline < route policy deadline, and the default bridge deadline above the default tool", () => {
+    for (const toolMs of [PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS, PAPERCLIP_TOOL_MAX_TIMEOUT_MS]) {
+      const relayDeadlineMs = toolMs + 5_000;
+      const [policy] = sandboxBridgeRelayRoutePolicies([{ ...route, deadlineMs: relayDeadlineMs }]);
+      expect(relayDeadlineMs).toBeGreaterThan(toolMs);
+      expect(policy!.deadlineMs).toBeGreaterThan(relayDeadlineMs);
+    }
+    expect(DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS).toBeGreaterThan(PAPERCLIP_TOOL_DEFAULT_TIMEOUT_MS);
+  });
+
   it("allows the MCP session headers only when relay routes opt in", () => {
     const headers = { "mcp-protocol-version": "2025-06-18", "mcp-session-id": "s1", authorization: "Bearer x", accept: "application/json" };
     expect(Object.keys(sanitizeSandboxCallbackBridgeHeaders(headers))).toEqual(["accept"]);
