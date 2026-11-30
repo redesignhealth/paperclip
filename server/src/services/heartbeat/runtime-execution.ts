@@ -37,6 +37,8 @@ import {
   type NativeWorkspaceFinalizationOwnership,
 } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createRunUsageRecorder } from "../usage-receipts.js";
+import { subscribeBridgeInfrastructureFailures } from "@paperclipai/adapter-utils/bridge-infrastructure-failure";
+import { recordInfrastructureToolFailure } from "../recovery/infrastructure-tool-failures.js";
 import { applyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-result";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isConversation } from "../agent-conversations.js";
@@ -862,6 +864,18 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           "capability memory guidance enabled",
         );
       }
+      const unsubscribeBridgeFailures = subscribeBridgeInfrastructureFailures(run.id, (failure) => {
+        void recordInfrastructureToolFailure(db, {
+          companyId: agent.companyId,
+          runId: run.id,
+          agentId: agent.id,
+          source: "callback_bridge",
+          kind: failure.kind,
+          status: failure.status,
+          target: `${failure.method} ${failure.path}`,
+          message: failure.message,
+        });
+      });
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
@@ -950,9 +964,19 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               authToken: authToken ?? undefined,
             }));
           },
-        );
-      if (!guardedDispatch.dispatched) return { dispatched: false };
-      adapterResult = await guardedDispatch.resultPromise;
+        ).catch((error: unknown) => {
+          unsubscribeBridgeFailures();
+          throw error;
+        });
+      if (!guardedDispatch.dispatched) {
+        unsubscribeBridgeFailures();
+        return { dispatched: false };
+      }
+      try {
+        adapterResult = await guardedDispatch.resultPromise;
+      } finally {
+        unsubscribeBridgeFailures();
+      }
     }
     adapterResult = identityRedactor.redact(adapterResult);
     if (run.runtimeMode === "legacy" && hasWorkspaceRestoreFailure(adapterResult.resultJson)

@@ -164,6 +164,7 @@ import {
   dispositionRepairDelayMs,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
 } from "./disposition-repair.js";
+import { hasInfrastructureToolFailure, INFRASTRUCTURE_FAILURE_REPAIR_DELAY_MS } from "./infrastructure-tool-failures.js";
 import {
   createActiveRunWatchdog,
   WatchdogDecisionApplicationError,
@@ -3144,7 +3145,17 @@ export function recoveryService(
     const sourceRun = input.latestRun?.id ? await db.select()
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)))
       .limit(1).then(rows => rows[0]) : null;
-    const timing = dispositionRepairDelayMs(input.attempt, input.fingerprint);
+    const baseTiming = dispositionRepairDelayMs(input.attempt, input.fingerprint);
+    // The source run's own Paperclip tool calls timed out or failed server-side
+    // (TECH-11277). An immediate repair turn would hit the same overloaded
+    // server, so back off. The reply is not lost: the completion path has already
+    // posted the final message. Existing attempt caps still bound the retries.
+    const sourceRunHadInfrastructureFailure = input.latestRun?.id
+      ? await hasInfrastructureToolFailure(db, { companyId: input.issue.companyId, runId: input.latestRun.id })
+      : false;
+    const timing = sourceRunHadInfrastructureFailure && baseTiming.delayMs < INFRASTRUCTURE_FAILURE_REPAIR_DELAY_MS
+      ? { ...baseTiming, delayMs: INFRASTRUCTURE_FAILURE_REPAIR_DELAY_MS }
+      : baseTiming;
     const now = new Date();
     const retryAt = new Date(now.getTime() + timing.delayMs);
     const idempotencyKey = `issue_disposition_repair:${input.issue.id}:${input.fingerprint}:${input.attempt}`;

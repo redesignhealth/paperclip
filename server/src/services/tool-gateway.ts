@@ -176,6 +176,10 @@ import {
   type ToolRuntimeSlotView,
 } from "./tool-runtime-supervisor.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
+import {
+  isInfrastructureFailureStatus,
+  recordInfrastructureToolFailure,
+} from "./recovery/infrastructure-tool-failures.js";
 import { unresolvedRecoveryToolInvocation } from "./recovery-effect-receipts.js";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import {
@@ -12422,6 +12426,21 @@ export function createToolGatewayService(
               errorMessage: message,
             });
           }
+        }
+        if (
+          isInfrastructureFailureStatus(status) &&
+          !(normalizedError instanceof ToolContentValidationError)
+        ) {
+          await recordInfrastructureToolFailure(db, {
+            companyId: session.companyId,
+            runId: session.runId,
+            agentId: session.agentId,
+            source: "tool_gateway",
+            kind: status === 504 ? "timeout" : "http_5xx",
+            status,
+            target: tool.name,
+            message,
+          });
         }
         await writeToolCallEvent({
           invocationId,
