@@ -73,8 +73,10 @@ import {
   isProcessAlive,
   createHeartbeatRecovery,
 } from "./heartbeat/recovery.js";
+import { AI_CONNECTION_BUSY_RETRY_REASON } from "../modules/run-dispatch/domain/wake-context.js";
 import {
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
+  WORKSPACE_BUSY_ERROR_CODE,
   isWorkspaceBusyDeferral,
   createHeartbeatRetries,
 } from "./heartbeat/retries.js";
@@ -84,6 +86,7 @@ export {
   WORKSPACE_BUSY_ERROR_CODE,
   WORKSPACE_BUSY_RETRY_BASE_DELAY_MS,
   WORKSPACE_BUSY_RETRY_JITTER_MS,
+  WORKSPACE_BUSY_RETRY_MAX_DELAY_MS,
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   type SharedWorkspaceHolder,
   WorkspaceBusyDeferral,
@@ -980,6 +983,7 @@ export function heartbeatService(
     findExecutionWorkspaceHolder,
     finalizeAiConnectionBusyDeferral,
     finalizeWorkspaceBusyDeferral,
+    wakeWorkspaceBusyRetries,
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
     scheduleBoundedRetry,
@@ -1564,6 +1568,17 @@ export function heartbeatService(
     if (!isHeartbeatRunTerminalStatus(updated.status)) return;
     if (previousStatus === updated.status) return;
     clearHeartbeatRunRuntimeStatus(updated.id);
+    // A run that was running has freed any shared workspace it held: wake
+    // parked workspace-busy retries in the company instead of letting them
+    // wait out their timer. Deferral cancellations never held a workspace, and
+    // waking on them would make parked retries wake each other in a loop.
+    if (
+      previousStatus === "running" &&
+      updated.errorCode !== WORKSPACE_BUSY_ERROR_CODE &&
+      updated.errorCode !== AI_CONNECTION_BUSY_RETRY_REASON
+    ) {
+      void wakeWorkspaceBusyRetries(updated.companyId);
+    }
     void emitAgentTaskRun(db, updated);
     void reportRunFailure(db, updated, failureReport);
   }

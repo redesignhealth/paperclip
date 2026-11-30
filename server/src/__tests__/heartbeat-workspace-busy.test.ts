@@ -21,6 +21,7 @@ import {
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   WORKSPACE_BUSY_RETRY_BASE_DELAY_MS,
   WORKSPACE_BUSY_RETRY_JITTER_MS,
+  WORKSPACE_BUSY_RETRY_MAX_DELAY_MS,
   WORKSPACE_BUSY_RETRY_REASON,
   WORKSPACE_BUSY_RETRY_WAKE_REASON,
   computeWorkspaceBusyRetryDelayMs,
@@ -55,21 +56,31 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 describe("computeWorkspaceBusyRetryDelayMs", () => {
-  it("stays within the base-delay-to-base-plus-jitter window", () => {
-    expect(computeWorkspaceBusyRetryDelayMs(() => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
-    expect(computeWorkspaceBusyRetryDelayMs(() => 0.5)).toBe(
-      WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS / 2,
-    );
-    expect(computeWorkspaceBusyRetryDelayMs(() => 1)).toBe(
-      WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
-    );
+  it("starts short and doubles per deferral attempt up to the cap", () => {
+    const delays = [0, 1, 2, 3, 4, 5, 20].map((attempt) => computeWorkspaceBusyRetryDelayMs(attempt, () => 0));
+    expect(delays).toEqual([5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]);
+    expect(delays[0]).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
+    expect(delays[delays.length - 1]).toBe(WORKSPACE_BUSY_RETRY_MAX_DELAY_MS);
   });
 
-  it("clamps out-of-range random sources instead of leaving the window", () => {
-    expect(computeWorkspaceBusyRetryDelayMs(() => -5)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
-    expect(computeWorkspaceBusyRetryDelayMs(() => 7)).toBe(
+  it("adds up to the jitter window and never drops below the base delay", () => {
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 0.5)).toBe(
+      WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS / 2,
+    );
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 1)).toBe(
       WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
     );
+    expect(computeWorkspaceBusyRetryDelayMs(3, () => 1)).toBe(40_000 + WORKSPACE_BUSY_RETRY_JITTER_MS);
+  });
+
+  it("clamps out-of-range random sources and attempts instead of leaving the window", () => {
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => -5)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(0, () => 7)).toBe(
+      WORKSPACE_BUSY_RETRY_BASE_DELAY_MS + WORKSPACE_BUSY_RETRY_JITTER_MS,
+    );
+    expect(computeWorkspaceBusyRetryDelayMs(-3, () => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(Number.POSITIVE_INFINITY, () => 0)).toBe(WORKSPACE_BUSY_RETRY_MAX_DELAY_MS);
+    expect(computeWorkspaceBusyRetryDelayMs(undefined, () => 0)).toBe(WORKSPACE_BUSY_RETRY_BASE_DELAY_MS);
   });
 });
 
@@ -1002,6 +1013,34 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     const finishedRetry = await waitForRunToLeaveActiveStates(retryRun!.id);
     expect(finishedRetry?.status).toBe("succeeded");
     expect(executedRunIds).toContain(retryRun!.id);
+  });
+
+  it("wakes a parked workspace-busy retry as soon as the holder run leaves running", async () => {
+    const fixture = await seedWorkspaceFixture();
+
+    const run = await heartbeat.invoke(
+      fixture.agentId,
+      "assignment",
+      { issueId: fixture.issueId, wakeReason: "issue_assigned" },
+      "system",
+    );
+    expect(run).not.toBeNull();
+    expect((await waitForRunToLeaveActiveStates(run!.id))?.status).toBe("cancelled");
+    const parked = await waitForRetryRun(run!.id);
+    expect(parked?.status).toBe("scheduled_retry");
+    // The fallback timer alone would keep this run parked for at least the base delay.
+    expect(new Date(parked!.scheduledRetryAt!).getTime() - Date.now()).toBeGreaterThan(1_000);
+
+    // The holder finishes through the normal status path; no scheduler tick runs.
+    await heartbeat.cancelRun(fixture.holderRunId, "test holder finished");
+
+    const deadline = Date.now() + 10_000;
+    let woken = await heartbeat.getRun(parked!.id);
+    while (woken?.status === "scheduled_retry" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      woken = await heartbeat.getRun(parked!.id);
+    }
+    expect(woken?.status).not.toBe("scheduled_retry");
   });
 
   it("still cancels an assignee retry at promotion when the issue is reassigned", async () => {
