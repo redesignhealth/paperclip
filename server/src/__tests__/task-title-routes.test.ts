@@ -167,6 +167,15 @@ describe("task titles", () => {
     await expect(rename(f, { title: "Conflicting retry" })).rejects.toThrow(/idempotency/);
   });
 
+  it("names the task through the native authority without an idempotency key and advertises it as optional", async () => {
+    const f = await server.fixture({ mode: "standard" });
+    await provisional(f);
+    const advertised = f.authority.definitions().find(tool => tool.name === "set_task_title")!.inputSchema as { required: string[] };
+    expect([...advertised.required].sort()).toEqual(["onlyIfProvisional", "title"]);
+    const { idempotencyKey: _omit, ...args } = { idempotencyKey: "", title: "Fix sign-in redirect", onlyIfProvisional: true };
+    expect(await f.authority.execute({ tool: "set_task_title", callId: randomUUID(), arguments: args })).toMatchObject({ title: "Fix sign-in redirect", changed: true });
+  });
+
   it("preserves a user edit and supports intentional renaming through the shared MCP/API path", async () => {
     const f = await server.fixture({ mode: "ask" });
     await provisional(f);
