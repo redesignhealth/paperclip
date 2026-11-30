@@ -41,9 +41,9 @@ const isSummarized = (cls) => cls.kind === "mechanical" && cls.action !== "needs
 // drivers). Left alone, git reads them from the work tree of whoever runs this, so the builder (a checkout of the PR
 // head) and the gate (a bare scratch repo) would disagree whenever a PR touches a .gitattributes. Every git call that
 // reads attributes is therefore pinned to the BASE commit (fork master, the same trusted tree for both): `attr.tree`
-// overrides the work tree in a checkout (checked on git 2.54 for merge-tree and diff). It needs git >= 2.41; an older
+// overrides the work tree in a checkout (checked on git 2.54 for merge-tree and diff). It needs git >= 2.43 (the release that added attr.tree); an older
 // git would ignore the setting silently, so buildResolutionDiff refuses to run on one.
-export const MIN_GIT = [2, 41];
+export const MIN_GIT = [2, 43];
 const attrPin = (base) => ["-c", `attr.tree=${base}`];
 
 function assertGitSupportsAttrPin(cwd) {
