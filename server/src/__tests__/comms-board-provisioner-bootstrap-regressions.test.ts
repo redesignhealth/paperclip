@@ -333,7 +333,7 @@ describeEmbeddedPostgres("comms-board provisioner bootstrap regressions (TECH-72
       if (authorization === undefined) continue;
       expect(authorization).not.toContain(LATE_ADMIN_TOKEN);
       expect(authorization).not.toContain(LATE_OWNERSHIP_TOKEN);
-      if (url === `${OWNERSHIP_URL}/agents`) expect(authorization).toBe(`Bearer ${OWNERSHIP_TOKEN}`);
+      if (url === `${OWNERSHIP_URL}/agents` || String(url).startsWith(`${OWNERSHIP_URL}/catalog/`)) expect(authorization).toBe(`Bearer ${OWNERSHIP_TOKEN}`);
       else boardBearers.push(authorization);
     }
     expect(boardBearers).toContain(`Bearer ${BOARD_ADMIN_TOKEN}`);
