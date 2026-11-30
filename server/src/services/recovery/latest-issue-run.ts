@@ -56,6 +56,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // Exported so tests can EXPLAIN the exact production queries.
 export function issueMainConditions(companyId: string, issueId: string): SQL[] | null {
   if (!UUID_RE.test(issueId)) return null; // avoid a uuid cast error for non-uuid keys
+  issueId = issueId.toLowerCase();
   return [
     eq(heartbeatRuns.companyId, companyId),
     sql`${heartbeatRuns.issueId} = ${issueId}::uuid`,
@@ -85,6 +86,8 @@ async function selectLatestIssueRun(
   issueId: string,
   extra: SQL[] = [],
 ) {
+  // issue_id and the snapshot's issueId are stored lowercase; match both branches on that.
+  if (UUID_RE.test(issueId)) issueId = issueId.toLowerCase(); // non-uuid keys (e.g. PAP-1) stay as given
   const main = issueMainConditions(companyId, issueId);
   const [mainRows, fallbackRows] = await Promise.all([
     main ? buildLatestIssueRunQuery(db, [...main, ...extra]) : Promise.resolve([] as LatestRun[]),
