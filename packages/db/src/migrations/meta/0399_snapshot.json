@@ -1,6 +1,6 @@
 {
-  "id": "98306a6d-506e-4303-a375-df0eb67b0b97",
-  "prevId": "595e6c17-ad27-4108-be1a-5a0fa454c52d",
+  "id": "c99166b5-6c0b-4ccb-9c36-17000eb028e7",
+  "prevId": "85e734ae-730b-4c13-9a20-157ffa6bdecd",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -43091,6 +43091,71 @@
           "isUnique": true,
           "where": "\"issues\".\"origin_kind\" = 'onboarding_first_task'",
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_company_execution_run_idx": {
+          "name": "issues_company_execution_run_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "execution_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"execution_run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_company_checkout_run_idx": {
+          "name": "issues_company_checkout_run_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "checkout_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issues\".\"checkout_run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_company_issue_number_idx": {
+          "name": "issues_company_issue_number_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_number",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }

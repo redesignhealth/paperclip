@@ -50,8 +50,8 @@ function dryRunJson(args, envOverrides = {}) {
   return JSON.parse(result.stdout);
 }
 
-const SHARD_COUNT = 12;
-const SERIALIZED_SHARD_COUNT = 9;
+const SHARD_COUNT = 6;
+const SERIALIZED_SHARD_COUNT = 4;
 
 test("the general-server shards form a complete, non-overlapping partition", () => {
   const shards = Array.from({ length: SHARD_COUNT }, (_, index) =>
@@ -411,7 +411,7 @@ const dotRunnerSuitePath = "server/src/__tests__/dot-runner.test.ts";
 const restartRecoverySuitePath =
   "server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts";
 
-// Mirrors pr-trusted.yml (12 shards, called by pr.yml so GITHUB_WORKFLOW is
+// Mirrors pr-trusted.yml (6 shards, called by pr.yml so GITHUB_WORKFLOW is
 // "PR"): the chat suite runs in its dedicated lanes and the cargo-dependent
 // native-runner suite in the Rust-cached final Verify Paperclip Runner vitest
 // shard, so together the three cover the full server group exactly.

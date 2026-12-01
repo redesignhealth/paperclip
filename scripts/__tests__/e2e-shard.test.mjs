@@ -18,7 +18,7 @@ const trustedPrWorkflowPath = ".github/workflows/pr-trusted.yml";
 const trustedPrWorkflow = path.join(repoRoot, trustedPrWorkflowPath);
 const routingWorkflow = path.join(repoRoot, ".github", "workflows", "ci-routing.yml");
 
-const SHARD_COUNT = 8;
+const SHARD_COUNT = 4;
 
 function runShard(args) {
   const result = spawnSync(process.execPath, [script, ...args], { cwd: repoRoot, encoding: "utf8" });
