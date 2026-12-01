@@ -111,6 +111,24 @@ export const issues = pgTable(
     )`),
     companyIdUq: unique("issues_company_id_uq").on(table.companyId, table.id),
     companyStatusIdx: index("issues_company_status_idx").on(table.companyId, table.status),
+    // Run-pointer lookups under row-level security (wake-queue release locks
+    // issues by `id = $ or execution_run_id = $ or checkout_run_id = $`). Only
+    // leakproof uuid equality is used, so the planner can BitmapOr these.
+    // Partial: most issues never hold a run pointer.
+    companyExecutionRunIdx: index("issues_company_execution_run_idx")
+      .on(table.companyId, table.executionRunId)
+      .where(sql`${table.executionRunId} IS NOT NULL`)
+      .concurrently(),
+    companyCheckoutRunIdx: index("issues_company_checkout_run_idx")
+      .on(table.companyId, table.checkoutRunId)
+      .where(sql`${table.checkoutRunId} IS NOT NULL`)
+      .concurrently(),
+    // Serves `max(issue_number)` for the per-company issue counter, which runs
+    // inside the issue-create transaction while the per-company
+    // issue-privacy-tree advisory lock is held.
+    companyIssueNumberIdx: index("issues_company_issue_number_idx")
+      .on(table.companyId, table.issueNumber)
+      .concurrently(),
     companyHarnessKindIdx: index("issues_company_harness_kind_idx").on(table.companyId, table.harnessKind),
     assigneeStatusIdx: index("issues_company_assignee_status_idx").on(
       table.companyId,

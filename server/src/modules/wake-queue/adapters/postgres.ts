@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
+import { buildIssueReleaseLockQuery } from "./issue-release-lock.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
@@ -1067,27 +1068,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // Lock the context issue (if any) and every issue that still references this
         // run, in id order, so two concurrent finalizations can never deadlock on
         // each other's row-lock acquisition order.
-        await tx.execute(
-          contextIssueId
-            ? sql`
-                select id from issues
-                where company_id = ${input.companyId}
-                  and (
-                    id = ${contextIssueId}
-                    or execution_run_id = ${run.id}
-                    or checkout_run_id = ${run.id}
-                  )
-                order by id
-                for update
-              `
-            : sql`
-                select id from issues
-                where company_id = ${input.companyId}
-                  and (execution_run_id = ${run.id} or checkout_run_id = ${run.id})
-                order by id
-                for update
-              `,
-        );
+        await tx.execute(buildIssueReleaseLockQuery(input.companyId, run.id, contextIssueId));
 
         if (input.resumeStrandedQueue && run.runtimeMode === "native") {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
