@@ -212,6 +212,16 @@ export const heartbeatRuns = pgTable(
       )
       .where(sql`${table.issueId} IS NULL AND (${table.contextSnapshot} ->> 'issueId') IS NOT NULL`)
       .concurrently(),
+    // Legacy runs bound to an issue only through their context snapshot (no
+    // native_issue_id, no issue_id). Keeps the run-milestone sweep's third
+    // binding arm off every issue-less run. The predicate is the arm's own
+    // redundant IS NOT NULL test, so the planner can prove it under RLS.
+    companyCtxBoundUpdatedIdx: index("heartbeat_runs_company_ctx_bound_updated_idx")
+      .on(table.companyId, table.updatedAt, table.id)
+      .where(
+        sql`${table.issueId} IS NULL AND ${table.nativeIssueId} IS NULL AND ((${table.contextSnapshot} ->> 'issueId') IS NOT NULL OR (${table.contextSnapshot} ->> 'taskId') IS NOT NULL)`,
+      )
+      .concurrently(),
     companyCtxTaskCreatedIdx: index("heartbeat_runs_company_ctx_task_created_idx").on(
       table.companyId,
       sql`(${table.contextSnapshot} ->> 'taskId')`,

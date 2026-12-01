@@ -570,6 +570,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0396_heartbeat_runs_issue_leakproof_idx.sql",
   "0397_agent_wakeup_requests_active_idx.sql",
   "0398_issues_run_pointer_and_number_idx.sql",
+  "0399_chat_run_join_leakproof_idx.sql",
 ]);
 
 async function applyPendingMigrationsManually(
