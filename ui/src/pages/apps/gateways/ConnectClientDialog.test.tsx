@@ -78,7 +78,8 @@ function storedToken(): ToolMcpGatewayToken {
     clientLabel: "research-client",
     ownerNote: "",
     allowedActions: ["tools/list", "tools/call"],
-    expiresAt: "2026-12-01T00:00:00.000Z",
+    // Relative to now: a fixed calendar date made this test fail once that date passed (the token reads as expired).
+    expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
     expiryOverrideReason: null,
     expiryOverrideByUserId: null,
     expiryOverrideByAgentId: null,
@@ -173,15 +174,21 @@ describe("ConnectClientDialog", () => {
         </QueryClientProvider>,
       );
     });
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
-
     expect(container.textContent).toContain("does not give it access to Paperclip or skills");
-    const copyButton = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Copy");
-    if (!copyButton) throw new Error("snippet copy button missing");
-    copyButton.click();
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
-
-    expect(copyTextMock).toHaveBeenCalledWith(expect.stringContaining('"Authorization": "Bearer pcgw_FULL_SECRET"'));
+    // The token is selected in an effect after the first render, and the copy button stays
+    // disabled until then. Wait for the enabled button instead of a fixed delay, so a loaded
+    // runner cannot click it before it is usable.
+    const findCopyButton = () =>
+      [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Copy");
+    await vi.waitFor(() => {
+      const button = findCopyButton();
+      expect(button, "snippet copy button missing").toBeDefined();
+      expect(button!.disabled).toBe(false);
+    });
+    findCopyButton()!.click();
+    await vi.waitFor(() => {
+      expect(copyTextMock).toHaveBeenCalledWith(expect.stringContaining('"Authorization": "Bearer pcgw_FULL_SECRET"'));
+    });
     expect(copyTextMock).toHaveBeenCalledWith(expect.stringContaining(
       `${window.location.origin}/api/tool-gateway/gateways/public-1/mcp`,
     ));
