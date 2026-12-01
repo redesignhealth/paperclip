@@ -17,7 +17,8 @@ import { secretService } from "../services/secrets.js";
  *
  * Upstream is pinned to `https://api.ashbyhq.com` from `PAPERCLIP_ASHBY_RELAY_BASE_URL` (HTTPS only, root path only).
  * Operations are restricted to a closed allowlist: read-only operations intersected with KNOWN_ASHBY_RELAY_READ_OPERATIONS
- * (`candidate.search`, `candidate.info`, `application.list`, `job.list`). Writes require explicit opt-in via
+ * (`candidate.search`, `candidate.info`, `application.list`, `job.list`, `applicationFeedback.list`,
+ * `interviewSchedule.list`, `interview.list`, `interview.info`). Writes require explicit opt-in via
  * `PAPERCLIP_ASHBY_RELAY_WRITE_OPERATIONS` and are intersected with KNOWN_ASHBY_RELAY_WRITE_OPERATIONS.
  * Auth requires a run-JWT (`actor.type === "agent" && actor.source === "agent_jwt"` with active run in database) and per-agent
  * opt-in `adapterConfig.env.PAPERCLIP_ASHBY_RELAY=on`.
@@ -57,6 +58,10 @@ export const KNOWN_ASHBY_RELAY_READ_OPERATIONS = new Set([
   "candidate.info",
   "application.list",
   "job.list",
+  "applicationFeedback.list",
+  "interviewSchedule.list",
+  "interview.list",
+  "interview.info",
 ]);
 
 export const KNOWN_ASHBY_RELAY_WRITE_OPERATIONS = new Set([
@@ -72,6 +77,10 @@ export const DEFAULT_ASHBY_RELAY_READ_OPERATIONS = [
   "candidate.info",
   "application.list",
   "job.list",
+  "applicationFeedback.list",
+  "interviewSchedule.list",
+  "interview.list",
+  "interview.info",
 ] as const;
 
 const OPERATION_RE = /^[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)+$/;

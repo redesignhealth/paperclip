@@ -13,6 +13,7 @@ import {
   ASHBY_RELAY_WRITE_OPERATIONS_ENV,
   ASHBY_UPSTREAM_ORIGIN,
   DEFAULT_ASHBY_RELAY_FALLBACK_COMPANIES,
+  DEFAULT_ASHBY_RELAY_READ_OPERATIONS,
   KNOWN_ASHBY_RELAY_READ_OPERATIONS,
   KNOWN_ASHBY_RELAY_WRITE_OPERATIONS,
   ashbyRelayRoutes,
@@ -436,6 +437,31 @@ describe("ashby relay (TECH-9966)", () => {
     const noSecret = build({ token: null });
     await request(noSecret.app).post(`${BASE}/job.list`).set("Content-Type", "application/json").send({}).expect(503);
     expect(noSecret.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("forwards the interview feedback and interview schedule read operations by default", async () => {
+    const newOps = ["applicationFeedback.list", "interviewSchedule.list", "interview.list", "interview.info"];
+    for (const op of newOps) {
+      expect(KNOWN_ASHBY_RELAY_READ_OPERATIONS.has(op)).toBe(true);
+      expect(KNOWN_ASHBY_RELAY_WRITE_OPERATIONS.has(op)).toBe(false);
+      const { app, fetchImpl } = build();
+      const res = await request(app).post(`${BASE}/${op}`).set("Content-Type", "application/json").send({}).expect(200);
+      expect(res.body).toEqual({ success: true, results: [{ id: "res-1", op }] });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect((fetchImpl.mock.calls[0] as [string, RequestInit])[0]).toBe(`${ASHBY_UPSTREAM_ORIGIN}/${op}`);
+    }
+  });
+
+  it("does not enable write operations by default and still 404s unknown interview/feedback operations", async () => {
+    const config = parseAshbyRelayConfig({ [ASHBY_RELAY_BASE_URL_ENV]: ASHBY_UPSTREAM_ORIGIN } as NodeJS.ProcessEnv);
+    expect(config?.writeOperations.size).toBe(0);
+    expect([...(config?.operations ?? [])].sort()).toEqual([...DEFAULT_ASHBY_RELAY_READ_OPERATIONS].sort());
+
+    const { app, fetchImpl } = build();
+    for (const op of ["interview.create", "interviewSchedule.create", "applicationFeedback.submit", "interviewSchedule.cancel", "interview.archive"]) {
+      await request(app).post(`${BASE}/${op}`).set("Content-Type", "application/json").send({}).expect(404);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("refuses operations off the allowlist with 404", async () => {
