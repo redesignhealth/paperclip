@@ -15121,6 +15121,102 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     ).toHaveLength(3);
   });
 
+  describe("Slack reply to a sender who cannot direct the agent", () => {
+    const replyActions = (endpointId: string) =>
+      db.select().from(chatActions).where(and(
+        eq(chatActions.endpointId, endpointId),
+        like(chatActions.providerActionId, "provider_effect:slack_unauthorized_reply:%"),
+      ));
+    const agentNameOf = async (agentId: string) =>
+      (await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId)))[0].name;
+    const sendSlack = (
+      callbacks: CreateChatSdkEndpointRuntimeOptions["callbacks"], endpointId: string,
+      thread: ReturnType<typeof makeThread>, id: string, userId: string, trigger: ChatSdkMessageTrigger = "direct_message",
+    ) => deliverMessage({
+      callbacks, endpointId, thread: thread.thread, trigger,
+      message: makeMessage({ id, text: "please do work", userId, mentioned: trigger === "mention" }),
+    });
+
+    it("replies once, privately to the sender, and never to an authorized sender", async () => {
+      const fixture = await seedCompany();
+      const { callbacks, endpoint, service } = await configuredSlackEndpoint(fixture, { allowUnlinkedPeople: false, linkedBoardUser: true });
+      try {
+        const expected = `Message not actioned. You are not authorized to assign tasks to ${await agentNameOf(fixture.assignedAgentId)}`;
+        const stranger = makeThread({ channelId: "D-STRANGER", id: "slack:D-STRANGER:", isDM: true });
+        await sendSlack(callbacks, endpoint.id, stranger, "1740000001.000100", "U-STRANGER");
+        await sendSlack(callbacks, endpoint.id, stranger, "1740000001.000100", "U-STRANGER");
+        await expect.poll(async () => (await replyActions(endpoint.id)).map((row) => row.status), { timeout: 10_000 }).toEqual(["processed"]);
+        expect(stranger.postEphemeral).toHaveBeenCalledTimes(1);
+        expect(stranger.postEphemeral).toHaveBeenCalledWith("U-STRANGER", expected, { fallbackToDM: false });
+        expect(stranger.post).not.toHaveBeenCalled();
+        await sendSlack(callbacks, endpoint.id, stranger, "1740000001.000100", "U-STRANGER");
+        expect(await replyActions(endpoint.id)).toHaveLength(1);
+        expect(stranger.postEphemeral).toHaveBeenCalledTimes(1);
+        expect(await service.listConversations(endpoint.id)).toEqual([]);
+        expect((await readChatDeliveriesByEndpointId(endpoint.id)).map((row) => row.state)).toEqual(["filtered"]);
+
+        await sendSlack(callbacks, endpoint.id, stranger, "1740000002.000100", "U-STRANGER");
+        await expect.poll(async () => (await replyActions(endpoint.id)).length, { timeout: 10_000 }).toBe(2);
+
+        const member = makeThread({ channelId: "D-MEMBER", id: "slack:D-MEMBER:", isDM: true });
+        await sendSlack(callbacks, endpoint.id, member, "1740000003.000100", "UBOARD");
+        expect(await replyActions(endpoint.id)).toHaveLength(2);
+        expect(member.postEphemeral).not.toHaveBeenCalled();
+        expect(await service.listConversations(endpoint.id)).toHaveLength(1);
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it("stays silent when an unauthorized sender posts in a channel without addressing the agent", async () => {
+      const fixture = await seedCompany();
+      const { callbacks, endpoint, service } = await configuredSlackEndpoint(fixture, { allowUnlinkedPeople: false });
+      try {
+        const channel = makeThread({ channelId: "C-OPEN", id: "slack:C-OPEN:1740000004.000100" });
+        await sendSlack(callbacks, endpoint.id, channel, "1740000004.000100", "U-STRANGER", "unaddressed_message");
+        expect((await readChatDeliveriesByEndpointId(endpoint.id)).map((row) => row.state)).toEqual(["filtered"]);
+        expect(await replyActions(endpoint.id)).toEqual([]);
+        expect(channel.postEphemeral).not.toHaveBeenCalled();
+        expect(channel.post).not.toHaveBeenCalled();
+        expect(await service.listConversations(endpoint.id)).toEqual([]);
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+    it("replies once when access is revoked between the first check and task creation", async () => {
+      const fixture = await seedCompany();
+      let revoke: (() => Promise<void>) | null = null;
+      const { callbacks, endpoint, service } = await configuredSlackEndpoint(fixture, {
+        allowUnlinkedPeople: false,
+        linkedBoardUser: true,
+        reachAuthorizationBarrier: async () => {
+          const run = revoke;
+          revoke = null;
+          await run?.();
+        },
+      });
+      try {
+        revoke = async () => {
+          await db.update(chatIdentityLinks).set({ status: "revoked", revokedAt: new Date() }).where(eq(chatIdentityLinks.endpointId, endpoint.id));
+        };
+        const member = makeThread({ channelId: "D-REVOKED", id: "slack:D-REVOKED:", isDM: true });
+        await sendSlack(callbacks, endpoint.id, member, "1740000005.000100", "UBOARD");
+        await expect.poll(async () => (await replyActions(endpoint.id)).map((row) => row.status), { timeout: 10_000 }).toEqual(["processed"]);
+        expect(member.postEphemeral).toHaveBeenCalledTimes(1);
+        expect(member.postEphemeral).toHaveBeenCalledWith(
+          "UBOARD",
+          `Message not actioned. You are not authorized to assign tasks to ${await agentNameOf(fixture.assignedAgentId)}`,
+          { fallbackToDM: false },
+        );
+        expect(await service.listConversations(endpoint.id)).toEqual([]);
+        expect((await readChatDeliveriesByEndpointId(endpoint.id)).map((row) => row.state)).toEqual(["filtered"]);
+      } finally {
+        await service.shutdown();
+      }
+    });
+  });
+
   it("uses GitHub numeric user ids for linked authority and rechecks membership on every follow-up", async () => {
     const fixture = await seedCompany();
     const { callbacks, endpoint, service, wakeup } =
