@@ -452,6 +452,28 @@ describe("ashby relay (TECH-9966)", () => {
     }
   });
 
+  it("forwards the notes, history, detail and directory read operations by default", async () => {
+    const newOps = ["candidate.listNotes", "application.info", "application.listHistory", "job.info", "interviewStage.list", "user.list"];
+    for (const op of newOps) {
+      expect(KNOWN_ASHBY_RELAY_READ_OPERATIONS.has(op)).toBe(true);
+      expect(KNOWN_ASHBY_RELAY_WRITE_OPERATIONS.has(op)).toBe(false);
+      const { app, fetchImpl } = build();
+      const res = await request(app).post(`${BASE}/${op}`).set("Content-Type", "application/json").send({}).expect(200);
+      expect(res.body).toEqual({ success: true, results: [{ id: "res-1", op }] });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect((fetchImpl.mock.calls[0] as [string, RequestInit])[0]).toBe(`${ASHBY_UPSTREAM_ORIGIN}/${op}`);
+    }
+  });
+
+  it("still 404s offer, compensation and unlisted read operations", async () => {
+    const { app, fetchImpl } = build();
+    for (const op of ["offer.list", "offer.info", "candidate.list", "candidate.updateNote", "application.update", "user.info", "apiKey.info"]) {
+      expect(KNOWN_ASHBY_RELAY_READ_OPERATIONS.has(op)).toBe(false);
+      await request(app).post(`${BASE}/${op}`).set("Content-Type", "application/json").send({}).expect(404);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("does not enable write operations by default and still 404s unknown interview/feedback operations", async () => {
     const config = parseAshbyRelayConfig({ [ASHBY_RELAY_BASE_URL_ENV]: ASHBY_UPSTREAM_ORIGIN } as NodeJS.ProcessEnv);
     expect(config?.writeOperations.size).toBe(0);
