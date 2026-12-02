@@ -11,6 +11,7 @@ import { slackToolCallSchema, isUuidLike } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../errors.js";
 import { assertCompanyAccess } from "./authz.js";
 import { executeConnectorTool } from "../services/connector-runtime.js";
+import { ToolGatewayHttpError } from "../services/tool-gateway.js";
 
 export function slackToolRoutes(db: Db, publicBaseUrl?: string) {
   const router = Router();
@@ -151,8 +152,9 @@ export function slackToolRoutes(db: Db, publicBaseUrl?: string) {
       const call = slackToolCallSchema.parse(req.body);
       if (!call.tool.startsWith("slack_"))
         throw forbidden("Expected a Slack tool");
-      res.set("Cache-Control", "no-store").json(
-        await executeConnectorTool(
+      let result: Awaited<ReturnType<typeof executeConnectorTool>>;
+      try {
+        result = await executeConnectorTool(
           db,
           {
             companyId,
@@ -163,8 +165,18 @@ export function slackToolRoutes(db: Db, publicBaseUrl?: string) {
           },
           call.tool,
           call.arguments,
-        ),
-      );
+        );
+      } catch (error) {
+        // A deliberate refusal (bot not in the channel, direct-message privacy, responses disabled) carries a
+        // fixed message written for the agent. Without this the error handler answers a bare 500 and the agent
+        // cannot tell a refusal from an outage. Server faults still go to the handler.
+        if (error instanceof ToolGatewayHttpError && error.status >= 400 && error.status < 500) {
+          res.status(error.status).set("Cache-Control", "no-store").json({ error: error.message, reasonCode: error.reasonCode });
+          return;
+        }
+        throw error;
+      }
+      res.set("Cache-Control", "no-store").json(result);
     },
   );
   return router;
