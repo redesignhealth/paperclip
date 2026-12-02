@@ -2,6 +2,7 @@ import { notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { authorizeSlackDocument } from "./slack-document.js";
 import { slackMessage } from "./slack-message.js";
 import { createHash } from "node:crypto";
+import { sanitizeAgentSlackMessage } from "@paperclipai/shared";
 import { and, eq, sql } from "drizzle-orm";
 import {
   assets,
@@ -185,7 +186,14 @@ export async function executeSlackWrite(
     }
     if (args.file) await authorizeSlackDocument(db, authority, api, args, true);
     let result: SlackObject;
-    const { idempotencyKey: _key, thread_ts: _thread, ...parameters } = args;
+    const { idempotencyKey: _key, thread_ts: _thread, ...rawParameters } = args;
+    // Agent-authored messages never carry interactive Block Kit elements or
+    // reserved approval-card ids (TECH-11296). The tool schema is strict and has
+    // no blocks today; this keeps that true if a field is ever added.
+    const parameters =
+      name === "slack_post_message" || name === "slack_update_message"
+        ? sanitizeAgentSlackMessage(rawParameters)
+        : rawParameters;
     if (name === "slack_open_dm") {
       if (!authority.endpoint.allowDirectMessages)
         throw forbidden("Direct messages are disabled");

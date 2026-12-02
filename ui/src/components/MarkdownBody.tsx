@@ -393,6 +393,8 @@ function extractMermaidSource(children: ReactNode): string | null {
   return flattenText(childProps.children).replace(/\n$/, "");
 }
 
+const INERT_DISALLOWED_ELEMENTS = ["button", "form", "select", "option", "textarea", "script", "iframe", "object", "embed", "style"];
+
 function safeMarkdownUrlTransform(url: string): string {
   if (url.startsWith(WORKSPACE_FILE_HREF_PREFIX)) return url;
   return parseMentionChipHref(url) ? url : defaultUrlTransform(url);
@@ -888,6 +890,7 @@ function MarkdownBodyImpl({
         {codeChildren}
       </code>
     ),
+    input: ({ node: _node, ...inputProps }) => <input {...inputProps} type="checkbox" disabled readOnly />,
     a: ({ node: _node, href, style: linkStyle, children: linkChildren, ...anchorProps }) => {
       const workspaceFileRef = parseWorkspaceFileHref(href);
       if (workspaceFileRef) {
@@ -1039,6 +1042,12 @@ function MarkdownBodyImpl({
         remarkPlugins={remarkPlugins}
         rehypePlugins={streamWords ? [rehypeStreamingWords] : undefined}
         components={components}
+        // Agent-authored markdown must never render working controls (TECH-11296).
+        // Raw HTML is already inert (no rehype-raw); this also drops any such
+        // element should a raw-HTML plugin ever be added. Task-list checkboxes
+        // (`input`) stay and are forced disabled in `components`.
+        disallowedElements={INERT_DISALLOWED_ELEMENTS}
+        unwrapDisallowed
         urlTransform={safeMarkdownUrlTransform}
       >
         {children}
