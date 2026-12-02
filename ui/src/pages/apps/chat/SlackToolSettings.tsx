@@ -222,7 +222,8 @@ export function SlackSearchView({
                 your DMs, and what they read is kept in their run records.
                 Only in tasks you start from a DM with the bot or from
                 Paperclip, never from a channel. After reading your DMs, an
-                agent can reply in Slack only in your own DM with the bot.
+                agent can still post anywhere it is otherwise allowed to,
+                so what it read could be repeated in a channel.
                 Slack asks you to approve this separately. You can turn it off
                 any time.
               </span>

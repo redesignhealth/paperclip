@@ -136,8 +136,6 @@ export async function authorizeSlackWrite(
   const channel = await authorizeSlackChannel(authority, api, channelId, options);
   if (channel.is_archived === true)
     throw forbidden("This Slack channel is archived");
-  // A task that read personal DMs may only answer in the DM with the person whose DMs were read.
-  await assertPersonalDmWriteAllowed(db, authority, channel);
   if (channel.is_im === true) {
     if (!authority.endpoint.allowDirectMessages)
       throw forbidden("Direct messages are disabled");
@@ -167,7 +165,7 @@ const PERSONAL_DM_SOURCE_PREFIX = "slack-private-dm:";
 export const SLACK_PERSONAL_DM_PRIVACY = "slack_personal_dm_private";
 export const personalDmPrivacy = () =>
   forbidden(
-    "This task read your direct messages, so Slack output stays in your own DM with the bot.",
+    "Your direct messages can only be read in a task started from a DM with the bot or from Paperclip.",
     { code: SLACK_PERSONAL_DM_PRIVACY },
   );
 
@@ -179,7 +177,7 @@ export const personalDmPrivacy = () =>
 export const personalDmReadsAllowed = (authority: Pick<SlackTaskAuthority, "conversation">) =>
   !authority.conversation || authority.conversation.isDirectMessage === true;
 
-/** Records that this task read the requester's own DMs or group DMs with their personal token. */
+/** Audit record that this task read the requester's own DMs or group DMs with their personal token. It does not restrict writes. */
 export async function recordSlackPersonalDmRead(
   db: Db,
   authority: SlackTaskAuthority,
@@ -206,9 +204,8 @@ export async function recordSlackPersonalDmRead(
 }
 
 /**
- * Slack user ids whose DMs this task has read with their personal token. Looked up across every Slack
- * connection in the company, not just the current one: a task can use more than one connection, and
- * reading through one must not open writes through another.
+ * Slack user ids whose DMs this task has read with their personal token, across every Slack connection in
+ * the company. Audit lookup only.
  */
 export async function personalDmReaders(
   db: Db,
@@ -233,42 +230,6 @@ export async function personalDmReaders(
         .map((id) => id.slice(id.lastIndexOf(":") + 1)),
     ),
   ];
-}
-
-/** True once this task has read personal DMs. */
-export const taskReadPersonalDms = async (
-  db: Db,
-  authority: Pick<SlackTaskAuthority, "endpoint" | "issueId">,
-) => (await personalDmReaders(db, authority)).length > 0;
-
-/**
- * After a task read personal DMs, Slack output may only go to the DM between the bot and the person whose
- * DMs were read. Called for every channel write.
- */
-export async function assertPersonalDmWriteAllowed(
-  db: Db,
-  authority: Pick<SlackTaskAuthority, "endpoint" | "issueId">,
-  channel: SlackObject,
-) {
-  const readers = await personalDmReaders(db, authority);
-  if (
-    readers.length > 0 &&
-    !(channel.is_im === true && readers.every((reader) => reader === channel.user))
-  )
-    throw personalDmPrivacy();
-}
-
-/** The same rule for writes that name no channel: no DM with anyone else, and no new channels. */
-export async function assertPersonalDmToolAllowed(
-  db: Db,
-  authority: Pick<SlackTaskAuthority, "endpoint" | "issueId" | "slackUserId">,
-  name: string,
-  args: Record<string, unknown>,
-) {
-  const outbound =
-    name === "slack_create_channel" ||
-    (name === "slack_open_dm" && typeof args.user === "string" && args.user !== authority.slackUserId);
-  if (outbound && (await taskReadPersonalDms(db, authority))) throw personalDmPrivacy();
 }
 
 /**

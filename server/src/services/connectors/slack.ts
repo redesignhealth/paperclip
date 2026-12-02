@@ -261,7 +261,7 @@ export async function executeSlackTool(
     // A reply in a channel conversation would reach that whole audience, so personal DMs are not read there.
     // Checked only once the channel is confirmed to be a personal DM, so other denials keep their own message.
     if (!personalDmReadsAllowed(authority)) throw personalDmPrivacy();
-    // Recorded before any content is returned, so later Slack writes in this task stay private.
+    // Recorded for audit before any content is returned.
     await recordSlackPersonalDmRead(db, authority, channel);
     personalDmChannels.add(id);
     return channel;
