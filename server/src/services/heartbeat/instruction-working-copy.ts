@@ -209,7 +209,10 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           await appendRunEvent(readRun(), { eventType: "instruction_save", stream: "system", level: "warn",
             message: storageWarning, payload: instructionSave });
         }
-        runtimeConfig = { ...runtimeConfig, instructionsFilePath: path.join(instructionCopy.localRoot, instructionCopy.entryFile) };
+        runtimeConfig = { ...runtimeConfig, instructionsFilePath: path.join(instructionCopy.localRoot, instructionCopy.entryFile),
+          // A managed bundle's root must follow the copy, or adapters that ship the whole bundle (Hermes in a sandbox)
+          // see the entry file outside the root and ship it alone (TECH-12226).
+          ...(readNonEmptyString(runtimeConfig.instructionsRootPath) ? { instructionsRootPath: instructionCopy.localRoot } : {}) };
         if (isAgentDirectoryCopy(instructionCopy)) {
           const workspace = parseObject(context.paperclipWorkspace);
           context.paperclipWorkspace = { ...workspace, agentHome: instructionCopy.executionRoot,
