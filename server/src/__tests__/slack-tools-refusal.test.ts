@@ -43,14 +43,32 @@ describe("slack task tools route: refusals", () => {
   it("answers a deliberate refusal with its status, message and reason code instead of a bare 500", async () => {
     executeConnectorTool.mockRejectedValue(new ToolGatewayHttpError(
       403, "This task read your direct messages, so Slack output stays in your own DM with the bot.",
-      "slack_personal_dm_private", { code: "slack_personal_dm_private", internal: "not for the caller" },
+      "slack_personal_dm_private", { code: "slack_personal_dm_private" },
     ));
     const res = await request(build()).post(URL).send(call).expect(403);
     expect(res.body).toEqual({
       error: "This task read your direct messages, so Slack output stays in your own DM with the bot.",
       reasonCode: "slack_personal_dm_private",
+      code: "slack_personal_dm_private",
     });
     expect(res.headers["cache-control"]).toBe("no-store");
+  });
+
+  it("passes on approval instructions and the rate-limit delay", async () => {
+    executeConnectorTool.mockRejectedValue(new ToolGatewayHttpError(409, "Tool action requires approval", "approval_required", {
+      actionRequestId: "act-1", invocationId: "inv-1", instructions: "Ask the requester to approve.",
+    }));
+    const approval = await request(build()).post(URL).send(call).expect(409);
+    expect(approval.body).toEqual({
+      error: "Tool action requires approval", reasonCode: "approval_required",
+      actionRequestId: "act-1", invocationId: "inv-1", instructions: "Ask the requester to approve.",
+    });
+    expect(approval.headers["retry-after"]).toBeUndefined();
+
+    executeConnectorTool.mockRejectedValue(new ToolGatewayHttpError(429, "Slack rate limit reached", "slack_rate_limited", { retryAfterSeconds: 12.2 }));
+    const limited = await request(build()).post(URL).send(call).expect(429);
+    expect(limited.headers["retry-after"]).toBe("13");
+    expect(limited.body).toMatchObject({ reasonCode: "slack_rate_limited", retryAfterSeconds: 12.2 });
   });
 
   it("keeps server faults generic", async () => {

@@ -171,7 +171,11 @@ export function slackToolRoutes(db: Db, publicBaseUrl?: string) {
         // fixed message written for the agent. Without this the error handler answers a bare 500 and the agent
         // cannot tell a refusal from an outage. Server faults still go to the handler.
         if (error instanceof ToolGatewayHttpError && error.status >= 400 && error.status < 500) {
-          res.status(error.status).set("Cache-Control", "no-store").json({ error: error.message, reasonCode: error.reasonCode });
+          // Details are written for the agent too: approval instructions and ids, or a rate-limit delay.
+          const retryAfter = error.details.retryAfterSeconds;
+          if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0)
+            res.set("Retry-After", String(Math.ceil(retryAfter)));
+          res.status(error.status).set("Cache-Control", "no-store").json({ error: error.message, reasonCode: error.reasonCode, ...error.details });
           return;
         }
         throw error;
