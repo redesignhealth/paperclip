@@ -209,30 +209,16 @@ describe("Slack DM reads with the person's own token", () => {
       DOTHER: { id: "DOTHER", is_im: true, user: "U9" },
     };
 
-    it("allows writes only to the person's own DM with the bot", async () => {
+    it("does not restrict writes: channels and other people's DMs stay governed by the normal write rules", async () => {
       const db = mockDb({ readDms: true });
       const unregister = registerSlackTaskAuthority(db, async () => authority);
       try {
         await expect(authorizeSlackWrite(db, authority, writeApi(channels), "CPUBLIC", SLACK_OTHER_USER_DM_OPTIONS))
-          .rejects.toMatchObject({ status: 403, details: { code: "slack_personal_dm_private" } });
-        await expect(authorizeSlackWrite(db, authority, writeApi(channels), "DOTHER", SLACK_OTHER_USER_DM_OPTIONS))
-          .rejects.toMatchObject({ status: 403, details: { code: "slack_personal_dm_private" } });
-        await expect(authorizeSlackWrite(db, authority, writeApi(channels), "DREQ", SLACK_OTHER_USER_DM_OPTIONS))
-          .resolves.toMatchObject({ id: "DREQ" });
-      } finally {
-        unregister();
-      }
-    });
-
-    it("only allows the DM with the person whose DMs were read", async () => {
-      // Someone else's DMs were read in this task: even the current requester's own DM is off limits.
-      const db = mockDb({ readDms: true, reader: "U9" });
-      const unregister = registerSlackTaskAuthority(db, async () => authority);
-      try {
-        await expect(authorizeSlackWrite(db, authority, writeApi(channels), "DREQ", SLACK_OTHER_USER_DM_OPTIONS))
-          .rejects.toMatchObject({ status: 403, details: { code: "slack_personal_dm_private" } });
+          .resolves.toMatchObject({ id: "CPUBLIC" });
         await expect(authorizeSlackWrite(db, authority, writeApi(channels), "DOTHER", SLACK_OTHER_USER_DM_OPTIONS))
           .resolves.toMatchObject({ id: "DOTHER" });
+        await expect(authorizeSlackWrite(db, authority, writeApi(channels), "DREQ", SLACK_OTHER_USER_DM_OPTIONS))
+          .resolves.toMatchObject({ id: "DREQ" });
       } finally {
         unregister();
       }
@@ -257,21 +243,16 @@ describe("Slack DM reads with the person's own token", () => {
       }
     });
 
-    it("blocks opening a DM with someone else and creating channels, but not the person's own DM", async () => {
+    it("does not block opening a DM with someone else", async () => {
       await withAuthority(async (db) => {
         const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
           const method = String(input).split("/").at(-1);
-          if (method === "users.info") return Response.json({ ok: true, user: { id: "U1", team_id: "T1" } });
-          if (method === "conversations.open") return Response.json({ ok: true, channel: { id: "DREQ" } });
+          if (method === "users.info") return Response.json({ ok: true, user: { id: "U9", team_id: "T1" } });
+          if (method === "conversations.open") return Response.json({ ok: true, channel: { id: "DOTHER" } });
           throw new Error(`Unexpected ${method}`);
         });
         await expect(executeSlackTool(db, binding, "slack_open_dm", { user: "U9", idempotencyKey: "00000000-0000-4000-8000-000000000011" }, fetchImpl as unknown as typeof fetch, "inv-1"))
-          .rejects.toMatchObject({ status: 403, details: { code: "slack_personal_dm_private" } });
-        await expect(executeSlackTool(db, binding, "slack_create_channel", { name: "leak", is_private: false, idempotencyKey: "00000000-0000-4000-8000-000000000012" }, fetchImpl as unknown as typeof fetch, "inv-1"))
-          .rejects.toMatchObject({ status: 403, details: { code: "slack_personal_dm_private" } });
-        expect(fetchImpl.mock.calls.some((call) => String(call[0]).endsWith("/conversations.open"))).toBe(false);
-        await expect(executeSlackTool(db, binding, "slack_open_dm", { idempotencyKey: "00000000-0000-4000-8000-000000000013" }, fetchImpl as unknown as typeof fetch, "inv-1"))
-          .resolves.toMatchObject({ channel: "DREQ" });
+          .resolves.toMatchObject({ channel: "DOTHER" });
       }, { readDms: true });
     });
   });
