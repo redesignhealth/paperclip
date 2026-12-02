@@ -329,7 +329,97 @@ class SyncScanWiringTests(unittest.TestCase):
         for path in (REPO_ROOT / ".github" / "rulesets").glob("*.json"):
             self.assertNotIn("sync-scan", path.read_text(encoding="utf-8"), path.name)
         self.assertNotIn("sync-scan", (REPO_ROOT / ".github" / "scripts" / "ci_aggregate.py").read_text(encoding="utf-8"))
-        self.assertNotIn("sync-scan", (REPO_ROOT / ".github" / "scripts" / "factory-merge-eligibility.mjs").read_text(encoding="utf-8"))
+        # TECH-9833: the factory auto-merge requires sync-scan success for a SYNC merge only (SYNC_REQUIRED_CHECKS), which is
+        # not the same as making it a required check of the ruleset or of ci-aggregate. Both stay as asserted above.
+        elig = (REPO_ROOT / ".github" / "scripts" / "factory-merge-eligibility.mjs").read_text(encoding="utf-8")
+        self.assertIn('SYNC_REQUIRED_CHECKS = [...REQUIRED_CHECKS, "sync-scan"]', elig)
+        self.assertIn('REQUIRED_CHECKS = ["argus-gate", "ci-aggregate"]', elig)
+
+
+class FactoryAutoMergeWiringTests(unittest.TestCase):
+    """TECH-9833: structure of the sync-capable factory auto-merge. Parsed YAML; nothing is executed."""
+
+    def setUp(self):
+        self.wf = load("factory-auto-merge.yml")
+        self.text = (WF / "factory-auto-merge.yml").read_text(encoding="utf-8")
+        self.jobs = self.wf["jobs"]
+
+    def script(self, job):
+        return "\n".join(s["with"]["script"] for s in steps(self.jobs[job]) if "with" in s and "script" in s["with"])
+
+    def test_three_jobs_and_the_triggers_are_unchanged(self):
+        self.assertEqual(set(self.jobs), {"inspect", "merge", "refresh-lockfile"})
+        self.assertEqual(set(self.wf["on"]), {"workflow_run", "schedule", "workflow_dispatch"})
+        self.assertEqual(self.wf["permissions"], {})
+
+    def test_inspect_is_read_only_and_never_runs_pr_code(self):
+        job = self.jobs["inspect"]
+        self.assertEqual(job["permissions"], {"contents": "read", "pull-requests": "read", "checks": "read"})
+        self.assertEqual(writes(job["permissions"]), set())
+        for step in steps(job):
+            if step.get("uses", "").startswith("actions/checkout@"):
+                self.assertEqual(step["with"]["ref"], "${{ github.sha }}")
+                self.assertIs(step["with"]["persist-credentials"], False)
+        self.assertNotIn("run", {k for s in steps(job) for k in s})  # no shell step at all
+        self.assertEqual(job["outputs"], {"facts": "${{ steps.inspect.outputs.facts }}"})
+
+    def test_inspect_runs_only_with_the_sync_switch_on(self):
+        cond = self.jobs["inspect"]["if"]
+        self.assertIn("vars.FACTORY_SYNC_AUTO_MERGE_ENABLED == 'true'", cond)
+        self.assertIn("vars.FACTORY_AUTO_MERGE_DISABLED != 'true'", cond)
+
+    def test_the_file_list_shortcut_needs_the_sync_switch(self):
+        # With the switch off a head is never treated as sync-shaped: the file list is fetched and the hold list and
+        # the 3000-file guard apply, even if facts from an earlier job are still present.
+        self.assertIn("const syncShaped = syncEnabled && record?.state === 'sync' && record?.head === sha;", self.text)
+
+    def test_merge_tolerates_a_skipped_inspect_only_with_the_switch_off_and_never_a_failed_one(self):
+        job = self.jobs["merge"]
+        self.assertEqual(job["needs"], "inspect")
+        cond = " ".join(job["if"].split())
+        self.assertIn("!cancelled()", cond)  # a skipped need must not skip the merge job
+        self.assertIn("vars.FACTORY_AUTO_MERGE_DISABLED != 'true'", cond)
+        self.assertIn("(needs.inspect.result == 'success' || (needs.inspect.result == 'skipped' && vars.FACTORY_SYNC_AUTO_MERGE_ENABLED != 'true'))", cond)
+        self.assertNotIn("failure", cond)
+
+    def test_sync_switch_is_a_variable_read_exactly_and_defaults_off(self):
+        env = next(s["env"] for s in steps(self.jobs["merge"]) if "env" in s and "SYNC_ENABLED" in s["env"])
+        self.assertEqual(env["SYNC_ENABLED"], "${{ vars.FACTORY_SYNC_AUTO_MERGE_ENABLED }}")
+        self.assertIn("process.env.SYNC_ENABLED === 'true'", self.script("merge"))
+        # the merge job's `if` reads it only to tolerate a skipped inspect; the on/off decision itself is in the pure function
+        self.assertEqual(self.jobs["merge"]["if"].count("FACTORY_SYNC_AUTO_MERGE_ENABLED"), 1)
+
+    def test_merge_method_comes_from_the_decision_and_is_pinned_to_the_head(self):
+        script = self.script("merge")
+        self.assertIn("merge_method: result.mergeMethod", script)
+        self.assertNotIn("merge_method: 'squash'", script)
+        self.assertNotIn("rebase", script)
+        self.assertIn("pull_number: c.number, sha, merge_method", script)
+        self.assertIn("result.mergeMethod !== 'squash' && result.mergeMethod !== 'merge'", script)
+
+    def test_merge_job_never_checks_out_or_runs_pr_code(self):
+        for banned in ["pull_request_target", "head_ref", "pull_request.title", "pull_request.body", "workflow_run.head_branch", "secrets: inherit"]:
+            self.assertNotIn(banned, self.text, banned)
+        for step in steps(self.jobs["merge"]):
+            if step.get("uses", "").startswith("actions/checkout@"):
+                self.assertEqual(step["with"]["ref"], "${{ github.sha }}")
+
+    def test_only_the_lockfile_dispatch_job_holds_actions_write_and_it_is_fixed(self):
+        for name, job in self.jobs.items():
+            self.assertEqual("actions" in writes(job["permissions"]), name == "refresh-lockfile", name)
+        job = self.jobs["refresh-lockfile"]
+        self.assertEqual(job["permissions"], {"actions": "write"})
+        self.assertIn("needs.merge.outputs.sync_merged == 'true'", job["if"])
+        self.assertIn("workflow_id: 'refresh-lockfile.yml', ref: 'master'", self.script("refresh-lockfile"))
+        self.assertNotIn("inputs", self.script("refresh-lockfile"))
+        dispatch = load("refresh-lockfile.yml")
+        self.assertIn("workflow_dispatch", dispatch["on"])  # the target must keep supporting dispatch
+
+    def test_every_action_is_pinned_to_a_full_sha(self):
+        for job in self.jobs.values():
+            for step in steps(job):
+                if "uses" in step:
+                    self.assertRegex(step["uses"], SHA_PIN)
 
 
 class GateTestsMirrorTests(unittest.TestCase):
