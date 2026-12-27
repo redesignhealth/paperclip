@@ -19,6 +19,8 @@
  *  - Instructions live in the Paperclip skill (`references/agent-profile-upkeep.md`, shipped with the server image), so
  *    changing them is a code change and needs no per-agent routine edit. The routine description carries only the
  *    hard guard rails plus the pointer.
+ *  - Shared machinery: `PerAgentRoutineSpec` parameterises the create/sweep/archive core, so a second per-agent
+ *    routine reuses it. The constants below are the first spec bound to that core.
  *
  * Off by default: `PAPERCLIP_DEFAULT_AGENT_PROFILE_ROUTINE_ENABLED` must be exactly "true" (kill switch: unset it; the
  * sweep stops creating routines, existing ones keep running until paused/archived). It also requires the default-MCP
@@ -40,9 +42,13 @@ export const AGENT_PROFILE_ROUTINE_TITLE = "Keep your Arcana one-pager (agent-pr
 export const AGENT_PROFILE_ROUTINE_BATCH_LIMIT = 50;
 const RETRY_BACKOFF_MS = 60 * 60_000;
 
+function isSpecEnabled(spec: PerAgentRoutineSpec, env: NodeJS.ProcessEnv): boolean {
+  return env[spec.enabledEnv]?.trim().toLowerCase() === "true";
+}
+
 /** Feature guard. Default OFF: unless explicitly "true" the sweep does nothing. */
 export function isDefaultAgentProfileRoutineEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env[DEFAULT_AGENT_PROFILE_ROUTINE_ENABLED_ENV]?.trim().toLowerCase() === "true";
+  return isSpecEnabled(AGENT_PROFILE_ROUTINE_SPEC, env);
 }
 
 /**
@@ -69,15 +75,45 @@ export function buildAgentProfileRoutineDescription(): string {
   ].join("\n");
 }
 
+const AGENT_PROFILE_ROUTINE_SPEC: PerAgentRoutineSpec = {
+  originKind: AGENT_PROFILE_ROUTINE_ORIGIN_KIND,
+  title: AGENT_PROFILE_ROUTINE_TITLE,
+  description: buildAgentProfileRoutineDescription(),
+  cronFor: agentProfileCronFor,
+  enabledEnv: DEFAULT_AGENT_PROFILE_ROUTINE_ENABLED_ENV,
+  requiredEntries: ["comms-board", "arcana-brain"],
+  lockKey: "agent-profile-routine",
+  triggerLabel: "daily",
+  activityAction: "agent.default_profile_routine.created",
+  activityActorId: "default-agent-profile-routine",
+};
+
 type SweepEnv = { env?: NodeJS.ProcessEnv };
 
 export type AgentProfileRoutineOutcome = "created" | "settled" | "skipped";
+
+/** Parameterises the per-agent routine machinery: one spec per routine. */
+export type PerAgentRoutineSpec = {
+  originKind: string;
+  title: string;
+  description: string;
+  cronFor: (agentId: string) => string;
+  enabledEnv: string;
+  /** default-MCP metadata entry keys whose `setup.state` must be `ready`. */
+  requiredEntries: string[];
+  /** Advisory-lock prefix, distinct per routine so two routines for one agent do not serialise each other. */
+  lockKey: string;
+  triggerLabel: string;
+  activityAction: string;
+  activityActorId: string;
+};
 
 function entryPath(key: string, ...rest: string[]) {
   const parts = [DEFAULT_MCP_METADATA_KEY, "entries", key, ...rest];
   return sql`ARRAY[${sql.join(parts.map((part) => sql`${part}::text`), sql`, `)}]`;
 }
 
+// Keyed by `${originKind}:${agentId}`: two routines for one agent back off independently.
 const failedUntil = new Map<string, number>();
 
 /** Test seam. */
@@ -86,23 +122,24 @@ export function __resetAgentProfileRoutineBackoffForTests() {
 }
 
 /**
- * Create the agent's profile routine unless one already exists (any status). Safe to call concurrently and repeatedly.
- * Errors propagate (the sweep isolates them per agent).
+ * Create the agent's routine for this spec unless one already exists (any status). Safe to call concurrently and
+ * repeatedly. Errors propagate (the sweep isolates them per agent).
  */
-export async function ensureAgentProfileRoutine(
+export async function ensurePerAgentRoutine(
   db: Db,
+  spec: PerAgentRoutineSpec,
   input: { companyId: string; agentId: string },
 ): Promise<{ outcome: AgentProfileRoutineOutcome; routineId: string | null }> {
   return db.transaction(async (tx) => {
     const txDb = tx as unknown as Db;
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`agent-profile-routine:${input.agentId}`}))`);
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`${spec.lockKey}:${input.agentId}`}))`);
     const [existing] = await txDb
       .select({ id: routines.id })
       .from(routines)
       .where(
         and(
           eq(routines.companyId, input.companyId),
-          eq(routines.originKind, AGENT_PROFILE_ROUTINE_ORIGIN_KIND),
+          eq(routines.originKind, spec.originKind),
           eq(routines.originId, input.agentId),
         ),
       )
@@ -114,8 +151,8 @@ export async function ensureAgentProfileRoutine(
     const routine = await svc.create(
       input.companyId,
       {
-        title: AGENT_PROFILE_ROUTINE_TITLE,
-        description: buildAgentProfileRoutineDescription(),
+        title: spec.title,
+        description: spec.description,
         assigneeAgentId: input.agentId,
         priority: "low",
         status: "active",
@@ -129,15 +166,15 @@ export async function ensureAgentProfileRoutine(
     );
     await txDb
       .update(routines)
-      .set({ originKind: AGENT_PROFILE_ROUTINE_ORIGIN_KIND, originId: input.agentId })
+      .set({ originKind: spec.originKind, originId: input.agentId })
       .where(eq(routines.id, routine.id));
     await svc.createTrigger(
       routine.id,
       {
         kind: "schedule",
-        label: "daily",
+        label: spec.triggerLabel,
         enabled: true,
-        cronExpression: agentProfileCronFor(input.agentId),
+        cronExpression: spec.cronFor(input.agentId),
         timezone: "UTC",
       },
       {},
@@ -146,12 +183,20 @@ export async function ensureAgentProfileRoutine(
   });
 }
 
-async function archiveRoutinesOfTerminatedAgents(db: Db): Promise<number> {
+/** Thin binding of the current constants to the shared core. */
+export async function ensureAgentProfileRoutine(
+  db: Db,
+  input: { companyId: string; agentId: string },
+): Promise<{ outcome: AgentProfileRoutineOutcome; routineId: string | null }> {
+  return ensurePerAgentRoutine(db, AGENT_PROFILE_ROUTINE_SPEC, input);
+}
+
+export async function archivePerAgentRoutinesOfTerminatedAgents(db: Db, spec: PerAgentRoutineSpec): Promise<number> {
   const archived: unknown = await db.execute(sql`
     update routines r
     set status = 'archived', updated_at = now()
     from agents a
-    where r.origin_kind = ${AGENT_PROFILE_ROUTINE_ORIGIN_KIND}
+    where r.origin_kind = ${spec.originKind}
       and r.origin_id = a.id::text
       and r.company_id = a.company_id
       and a.status = 'terminated'
@@ -163,16 +208,17 @@ async function archiveRoutinesOfTerminatedAgents(db: Db): Promise<number> {
 }
 
 /**
- * Settle every eligible agent that has no profile routine yet. Eligible = not paused/terminated/pending approval, in a
- * non-archived company inside the rollout scope, with BOTH a ready comms-board identity and a ready Arcana brain.
+ * Settle every eligible agent that has no routine for this spec yet. Eligible = not paused/terminated/pending
+ * approval, in a non-archived company inside the rollout scope, with every required default-MCP entry ready.
  */
-export async function sweepAgentProfileRoutines(
+export async function sweepPerAgentRoutines(
   db: Db,
+  spec: PerAgentRoutineSpec,
   options: SweepEnv & { limit?: number; now?: number } = {},
 ): Promise<{ created: number; archived: number }> {
   const totals = { created: 0, archived: 0 };
   const env = options.env ?? process.env;
-  if (!isDefaultAgentProfileRoutineEnabled(env) || !isDefaultMcpSpecEnabled(env)) return totals;
+  if (!isSpecEnabled(spec, env) || !isDefaultMcpSpecEnabled(env)) return totals;
   const scope = readDefaultMcpTemplateScope();
   if (scope.mode === "none" || (scope.mode === "allowlist" && scope.companyIds.length === 0)) return totals;
   const scopeSql =
@@ -182,12 +228,16 @@ export async function sweepAgentProfileRoutines(
   const now = options.now ?? Date.now();
 
   try {
-    totals.archived = await archiveRoutinesOfTerminatedAgents(db);
+    totals.archived = await archivePerAgentRoutinesOfTerminatedAgents(db, spec);
   } catch (err) {
     logger.warn({ errorClass: err instanceof Error ? err.constructor.name : typeof err }, "agent profile routine archive failed");
   }
 
   // Type-guarded in the expression itself, so one malformed legacy metadata row cannot abort the batch.
+  const requiredEntriesSql = sql.join(
+    spec.requiredEntries.map((key) => sql`a.metadata #>> ${entryPath(key, "setup", "state")} = 'ready'`),
+    sql` and `,
+  );
   const found: unknown = await db.execute(sql`
     select a.id as id, a.company_id as company_id
     from agents a
@@ -195,12 +245,11 @@ export async function sweepAgentProfileRoutines(
     where a.status in ('active', 'idle', 'running', 'error')
       and c.status <> 'archived'
       ${scopeSql}
-      and a.metadata #>> ${entryPath("comms-board", "setup", "state")} = 'ready'
-      and a.metadata #>> ${entryPath("arcana-brain", "setup", "state")} = 'ready'
+      and ${requiredEntriesSql}
       and not exists (
         select 1 from routines r
         where r.company_id = a.company_id
-          and r.origin_kind = ${AGENT_PROFILE_ROUTINE_ORIGIN_KIND}
+          and r.origin_kind = ${spec.originKind}
           and r.origin_id = a.id::text
       )
     order by random()
@@ -211,16 +260,16 @@ export async function sweepAgentProfileRoutines(
     company_id: string;
   }>;
   for (const row of rows) {
-    if ((failedUntil.get(row.id) ?? 0) > now) continue;
+    if ((failedUntil.get(`${spec.originKind}:${row.id}`) ?? 0) > now) continue;
     try {
-      const result = await ensureAgentProfileRoutine(db, { companyId: row.company_id, agentId: row.id });
+      const result = await ensurePerAgentRoutine(db, spec, { companyId: row.company_id, agentId: row.id });
       if (result.outcome !== "created") continue;
       totals.created += 1;
       await logActivity(db, {
         companyId: row.company_id,
         actorType: "system",
-        actorId: "default-agent-profile-routine",
-        action: "agent.default_profile_routine.created",
+        actorId: spec.activityActorId,
+        action: spec.activityAction,
         entityType: "agent",
         entityId: row.id,
         // Non-secret facts only.
@@ -228,7 +277,7 @@ export async function sweepAgentProfileRoutines(
       });
     } catch (err) {
       // e.g. the company has no responsible user yet: retry later, quietly, and never affect another agent.
-      failedUntil.set(row.id, now + RETRY_BACKOFF_MS);
+      failedUntil.set(`${spec.originKind}:${row.id}`, now + RETRY_BACKOFF_MS);
       logger.warn(
         { agentId: row.id, errorClass: err instanceof Error ? err.constructor.name : typeof err },
         "default agent profile routine creation failed",
@@ -236,4 +285,12 @@ export async function sweepAgentProfileRoutines(
     }
   }
   return totals;
+}
+
+/** Thin binding of the current constants to the shared core. */
+export async function sweepAgentProfileRoutines(
+  db: Db,
+  options: SweepEnv & { limit?: number; now?: number } = {},
+): Promise<{ created: number; archived: number }> {
+  return sweepPerAgentRoutines(db, AGENT_PROFILE_ROUTINE_SPEC, options);
 }
