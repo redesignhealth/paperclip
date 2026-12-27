@@ -66,8 +66,11 @@ describe("agent self-review routine: pure parts", () => {
       "update_agent_profile",
       "agent-profile:",
       "update_profile",
-      "proposals_get",
-      "reviewed=",
+      "proposals_list_pending",
+      "proposals_list_history",
+      "rationale",
+      "reviewed=1 proposed=",
+      "no tabs, emoji",
       "2000",
       "secrets",
       "PHI",
@@ -79,6 +82,10 @@ describe("agent self-review routine: pure parts", () => {
     // The final comment carries counts and the proposal id, never description text.
     expect(text).toMatch(/never[^\n]{0,120}description text[^\n]{0,120}(?:final )?comment/i);
     expect(text).toMatch(/MEANINGFUL/);
+    expect(text).toMatch(/Never name a person or include an email address or phone number/);
+    expect(text).toMatch(/still pending, propose nothing/);
+    expect(text).toMatch(/refused \(422 or 409\), do not retry/);
+    expect(text).not.toMatch(/how to reach you|personal contact/);
     expect(text).toMatch(/no directory_id|without[^\n]{0,40}directory_id/i);
   });
 });
