@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { activityLog, agents, companies, createDb, routineRevisions, routines, routineTriggers, principalPermissionGrants } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { COMMS_BOARD_REVIEWED_TOOLS } from "../services/default-mcp-spec.js";
 import {
   __resetDefaultMcpTemplateScopeForTests,
   captureDefaultMcpTemplateScope,
@@ -58,6 +59,12 @@ describe("agent self-review routine: pure parts", () => {
     }
   });
 
+  it("names only board tools on the reviewed comms-board allowlist", () => {
+    const named = buildAgentSelfReviewRoutineDescription().match(/\b(?:comms|proposals)_[a-z_]+/g) ?? [];
+    expect(named.length).toBeGreaterThan(0);
+    for (const tool of named) expect(COMMS_BOARD_REVIEWED_TOOLS, tool).toContain(tool);
+  });
+
   it("carries the full procedure and the hard rules", () => {
     const text = buildAgentSelfReviewRoutineDescription();
     for (const needle of [
@@ -66,8 +73,7 @@ describe("agent self-review routine: pure parts", () => {
       "update_agent_profile",
       "agent-profile:",
       "update_profile",
-      "proposals_list_pending",
-      "proposals_list_history",
+      "proposals_get",
       "rationale",
       "reviewed=1 proposed=",
       "no tabs, emoji",
@@ -84,6 +90,7 @@ describe("agent self-review routine: pure parts", () => {
     expect(text).toMatch(/MEANINGFUL/);
     expect(text).toMatch(/Never name a person or include an email address or phone number/);
     expect(text).toMatch(/still pending, propose nothing/);
+    expect(text).toMatch(/proposal=<id>/);
     expect(text).toMatch(/refused \(422 or 409\), do not retry/);
     expect(text).not.toMatch(/how to reach you|personal contact/);
     expect(text).toMatch(/no directory_id|without[^\n]{0,40}directory_id/i);
@@ -229,5 +236,18 @@ describeEmbeddedPostgres("sweepAgentSelfReviewRoutines", () => {
     expect((await sweepAgentProfileRoutines(db, { env: { ...ON, PAPERCLIP_DEFAULT_AGENT_PROFILE_ROUTINE_ENABLED: "true" } })).created).toBe(0);
     expect((await sweepAgentSelfReviewRoutines(db, { env: ON })).created).toBe(0);
     expect(await routinesFor(companyId)).toHaveLength(2);
+  });
+
+  it("archives a terminated agent's self-review routine and leaves its profile routine alone", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent(companyId, commsAndArcana);
+    const profileEnv = { ...ON, PAPERCLIP_DEFAULT_AGENT_PROFILE_ROUTINE_ENABLED: "true" };
+    await sweepAgentProfileRoutines(db, { env: profileEnv });
+    await sweepAgentSelfReviewRoutines(db, { env: ON });
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, agentId));
+
+    expect(await sweepAgentSelfReviewRoutines(db, { env: ON })).toEqual({ created: 0, archived: 1 });
+    const status = Object.fromEntries((await routinesFor(companyId)).map((r) => [r.originKind, r.status]));
+    expect(status).toEqual({ default_agent_profile: "active", [AGENT_SELF_REVIEW_ROUTINE_ORIGIN_KIND]: "archived" });
   });
 });

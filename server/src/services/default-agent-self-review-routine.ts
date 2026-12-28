@@ -6,7 +6,7 @@
  * routine machinery (`PerAgentRoutineSpec`), so the routine is one ordinary weekly routine per agent, visible and
  * pausable in the Routines UI, and keyed (origin_kind, origin_id = agent id).
  *
- * Off by default: `PAPERCLIP_DEFAULT_AGENT_SELF_REVIEW_ROUTINE_ENABLED` must be exactly "true". Not wired yet: the
+ * Off by default: `PAPERCLIP_DEFAULT_AGENT_SELF_REVIEW_ROUTINE_ENABLED` must be "true" (trimmed, any case). Not wired yet: the
  * sweep is called nowhere until a follow-up PR adds it to the default-MCP setup sweep.
  *
  * All instructions live in the routine description, not in a skill reference, because `skills/**` is upstream-owned.
@@ -24,14 +24,15 @@ export const DEFAULT_AGENT_SELF_REVIEW_ROUTINE_ENABLED_ENV = "PAPERCLIP_DEFAULT_
 export const AGENT_SELF_REVIEW_ROUTINE_ORIGIN_KIND = "default_agent_self_review";
 export const AGENT_SELF_REVIEW_ROUTINE_TITLE = "Weekly self-review of your agent catalog description";
 
-/** Feature guard. Default OFF: unless explicitly "true" the sweep does nothing. */
+/** Feature guard. Default OFF: unless the trimmed value is "true" in any case, the sweep does nothing. */
 export function isDefaultAgentSelfReviewRoutineEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[DEFAULT_AGENT_SELF_REVIEW_ROUTINE_ENABLED_ENV]?.trim().toLowerCase() === "true";
 }
 
 /**
  * Deterministic per-agent weekly slot: minute 0-59, hour 07:00-10:59 UTC, Monday-Friday. Stable for an agent across
- * restarts. The `self-review:` prefix keeps it off the same slot as the profile routine's daily run.
+ * restarts. The `self-review:` prefix and the weekday field make a same-minute clash with the profile routine's
+ * daily run rare (about 1 in 240 agents), not impossible; a clash only starts two separate runs at once.
  */
 export function agentSelfReviewCronFor(agentId: string): string {
   const digest = createHash("sha256").update(`self-review:${agentId}`).digest();
@@ -46,7 +47,7 @@ export function buildAgentSelfReviewRoutineDescription(): string {
     `Weekly self-review of your own agent-catalog description. One run covers one agent: you.`,
     ``,
     `1. Read your own profile: call \`comms_get_agent_profile\` without a \`directory_id\` argument. If \`found\` is false, or you do not have the comms board tools (missing, \`installation_required\`, or an owner is required), do nothing, write one line saying so, and mark the issue done.`,
-    `2. Check your earlier proposals with \`proposals_list_pending\` and \`proposals_list_history\` (they list only your own). If an \`update_agent_profile\` proposal of yours is still pending, propose nothing this run. If one was rejected, propose again only if your work changed meaningfully after that rejection, never just reworded.`,
+    `2. Find your previous run of this routine (the most recent earlier issue with this title assigned to you) and read the \`proposal=<id>\` in its final comment. If it names an id, call \`proposals_get\` with it. If that proposal is still pending, propose nothing this run. If it was rejected, propose again only if your work changed meaningfully after that rejection, never just reworded.`,
     `3. Compare the \`description\` with what you do now: your instructions, your tools, your skills and your recent work. A good description says your purpose, what you can do, and which team or channel to contact. Never name a person or include an email address or phone number; the catalog shows your owner separately.`,
     `4. Only if the difference is MEANINGFUL (a new purpose, or a new or removed capability) submit exactly one proposal with \`proposals_submit\`: kind \`update_agent_profile\`, action \`{"target_id": "agent-profile:<directory_id from step 1>", "action_type": "update_profile", "description": "<new text>"}\`, and nothing else in action. In \`rationale\`, say in one sentence what changed, without quoting the old or new description. For wording-only or small differences, propose nothing.`,
     `5. The description text: at most 2000 characters; plain Latin letters, digits and ordinary punctuation only (no tabs, emoji, arrows or math symbols); at most two line breaks in a row; no character repeated more than 10 times in a row. Never include secrets, tokens, passwords, PHI, PII, or URLs with credentials. Never change owner, status, kind, visibility, bindings or platform.`,
