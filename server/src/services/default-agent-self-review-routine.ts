@@ -6,8 +6,10 @@
  * routine machinery (`PerAgentRoutineSpec`), so the routine is one ordinary weekly routine per agent, visible and
  * pausable in the Routines UI, and keyed (origin_kind, origin_id = agent id).
  *
- * Off by default: `PAPERCLIP_DEFAULT_AGENT_SELF_REVIEW_ROUTINE_ENABLED` must be "true" (trimmed, any case). Not wired yet: the
- * sweep is called nowhere until a follow-up PR adds it to the default-MCP setup sweep.
+ * Off by default: `PAPERCLIP_DEFAULT_AGENT_SELF_REVIEW_ROUTINE_ENABLED` must be "true" (trimmed, any case).
+ * `sweepAgentSelfReviewRoutines` runs in the default-MCP setup sweep, after the profile routine sweep. Before turning it
+ * on, the board must serve profiles from the agent registry: with the board's built-in directory the description is
+ * empty, so every agent would propose one.
  *
  * All instructions live in the routine description, not in a skill reference, because `skills/**` is upstream-owned.
  */

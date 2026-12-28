@@ -48,6 +48,7 @@ import { logActivity } from "./activity-log.js";
 import { sweepBrainBindings } from "./arcana-brain-binding.js";
 import { sweepDefaultInstalls } from "./default-mcp-install-reconcile.js";
 import { sweepAgentProfileRoutines } from "./default-agent-profile-routine.js";
+import { sweepAgentSelfReviewRoutines } from "./default-agent-self-review-routine.js";
 import { ARCANA_IDENTITY_RECIPE_VERSION, composeArcanaBrainIdentity, provisionArcanaBrain, resolveArcanaProvisionerConfig, sha256Hex } from "./arcana-provisioner-client.js";
 import { syncConnectionCredentialBindings } from "./connection-credential-bindings.js";
 import {
@@ -834,6 +835,9 @@ export function startDefaultMcpSetupSweep(db: Db, ctx: Omit<DefaultMcpSetupConte
       // After setup and binding, so an agent that just became ready gets its daily one-pager routine (TECH-7713).
       .then(() => sweepAgentProfileRoutines(db, { env: ctx.env }))
       .catch((err) => logger.warn({ errorClass: err instanceof Error ? err.constructor.name : typeof err }, "agent profile routine sweep failed"))
+      // Weekly catalog self-review for agents with a ready board identity (TECH-8360); off unless its env flag is "true".
+      .then(() => sweepAgentSelfReviewRoutines(db, { env: ctx.env }))
+      .catch((err) => logger.warn({ errorClass: err instanceof Error ? err.constructor.name : typeof err }, "agent self-review routine sweep failed"))
       // Memory tokens expire after 90 days: rotate those inside the window (no-op unless agent memory is configured).
       .then(() => sweepAgentMemoryRotation(db, { env: ctx.env, fetchImpl: ctx.fetchImpl, now: ctx.now }))
       .catch((err) => logger.warn({ errorClass: err instanceof Error ? err.constructor.name : typeof err }, "agent memory rotation sweep failed"))

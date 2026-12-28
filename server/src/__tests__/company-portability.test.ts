@@ -2634,6 +2634,59 @@ describe("company portability", () => {
         lastRun: null,
         activeIssue: null,
       },
+      {
+        id: "routine-self-review",
+        companyId: "company-1",
+        projectId: null,
+        goalId: null,
+        parentIssueId: null,
+        title: "Weekly self-review of your agent catalog description",
+        description: "Weekly self-review.",
+        assigneeAgentId: "agent-1",
+        priority: "medium",
+        status: "paused",
+        concurrencyPolicy: "coalesce_if_active",
+        catchUpPolicy: "skip_missed",
+        createdByAgentId: null,
+        createdByUserId: null,
+        updatedByAgentId: null,
+        updatedByUserId: null,
+        lastTriggeredAt: null,
+        lastEnqueuedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        originKind: "default_agent_self_review",
+        originId: "agent-1",
+        originFingerprint: null,
+        triggers: [
+          {
+            id: "trigger-self-review",
+            companyId: "company-1",
+            routineId: "routine-self-review",
+            kind: "schedule",
+            label: "Weekly review",
+            enabled: false,
+            cronExpression: "0 9 * * 1",
+            timezone: "UTC",
+            nextRunAt: null,
+            lastFiredAt: null,
+            publicId: "public-self-review",
+            secretId: "secret-self-review",
+            signingMode: null,
+            replayWindowSec: null,
+            lastRotatedAt: null,
+            lastResult: null,
+            createdByAgentId: null,
+            createdByUserId: null,
+            updatedByAgentId: null,
+            updatedByUserId: null,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        ],
+        lastRun: null,
+        activeIssue: null,
+      },
     ]);
 
     const exported = await portability.exportBundle("company-1", {
@@ -2652,7 +2705,8 @@ describe("company portability", () => {
     expect(exported.manifest.agents.map((agent) => agent.slug)).toEqual(["claudecoder"]);
     expect(exported.manifest.issues).toEqual([]);
     expect(exported.warnings).toContain("Skipped 1 built-in managed agent from export.");
-    expect(exported.warnings).toContain("Skipped 1 built-in managed routine from export.");
+    expect(exported.files["tasks/weekly-self-review-of-your-agent-catalog-description/TASK.md"]).toBeUndefined();
+    expect(exported.warnings).toContain("Skipped 2 built-in managed routines from export.");
   });
 
   it("imports recurring task packages as routines instead of one-time issues", async () => {
