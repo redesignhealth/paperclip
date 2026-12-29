@@ -709,6 +709,39 @@ brain has nothing to cite). One-pager exists, or a profile proposal is pending: 
 NOT used: the Arcana pilot backend has no revise route (`apply_source_revise` is determinately unsupported, TECH-7161), so an
 approved revise would fail with `apply_failed`. Updating the reference doc is how revise gets enabled once Arcana supports it.
 
+## Weekly job: agent catalog self-review (TECH-8360)
+
+`server/src/services/default-agent-self-review-routine.ts`. Each agent keeps its own agent-catalog description current: once a
+week it reads its profile with `comms_get_agent_profile` and, only when the description is meaningfully out of date, submits one
+`update_agent_profile` proposal (`action`: `target_id` `agent-profile:<directory_id>`, `action_type` `update_profile`,
+`description`). The agent's owner approves or rejects it on the comms board; nothing is auto-approved.
+
+Routine: one per agent, weekly schedule trigger (UTC, per-agent deterministic weekday Monday-Friday and time 07:00-10:59 from
+`sha256("self-review:" + agentId)`), `skip_if_active`, assigned to the agent, visible and pausable in the Routines UI. Keyed
+`(origin_kind = default_agent_self_review, origin_id = agent id)`, with the same settle, no-revive, terminated-agent archive and
+no-export rules as the one-pager routine above, through the same `PerAgentRoutineSpec` core.
+
+Attachment: `sweepAgentSelfReviewRoutines` runs in the 60s default-MCP sweep right after the one-pager routine sweep. An agent is
+eligible when it is not paused/terminated/pending approval, its company is not archived and is in the rollout scope, and its
+`comms-board` entry is `ready` (no Arcana brain needed).
+
+Flag: `PAPERCLIP_DEFAULT_AGENT_SELF_REVIEW_ROUTINE_ENABLED=true` (default off; also needs `PAPERCLIP_DEFAULT_MCP_SPEC_ENABLED`).
+Unsetting it stops new routines; pause or archive existing ones to stop runs. Before turning it on:
+
+- The comms board must serve profiles from the agent registry. With the board's built-in directory the description is empty and
+  `directory_id` is the board's own id, so every agent would propose a description the registry cannot apply.
+- The board must accept `update_agent_profile` proposals and the registry applier must be configured; otherwise every proposal
+  is refused or never applied.
+
+Instructions: the whole procedure is the routine description (no skill reference, because `skills/**` is upstream-owned). It
+uses only `comms_get_agent_profile`, `proposals_get` and `proposals_submit` from the reviewed allowlist. The agent finds its
+previous proposal through the `proposal=<id>` in its previous run's final comment, proposes nothing while that proposal is
+pending, and after a rejection proposes again only if its work changed. The description text follows the registry's own rules
+(at most 2000 characters, Latin text only, no person, email or phone). A run ends with one comment of counts only:
+`reviewed=1 proposed=<0|1> failed=<0|1> proposal=<id or none>`; description text never appears in it. The text is copied into
+each routine when it is created: changing it later reaches only new routines. The sweep never rewrites, revives or recreates
+a settled routine (archived included), so a change that must reach existing agents means editing their routine descriptions.
+
 ## Shared-org rh-mcp service token (`rh-mcp-service`, TECH-8066)
 
 Personal orgs keep the OAuth `rh-mcp` seed. A company whose `visibility` is `shared` instead gets one bot-token
