@@ -65,6 +65,14 @@ describe("agent self-review routine: pure parts", () => {
     for (const tool of named) expect(COMMS_BOARD_REVIEWED_TOOLS, tool).toContain(tool);
   });
 
+  it("carries a pending proposal id forward even when the run exits early", () => {
+    const step1 = buildAgentSelfReviewRoutineDescription()
+      .split("\n")
+      .find((line) => line.startsWith("1. "))!;
+    expect(step1).toContain("reviewed=0 proposed=0 failed=<0|1> proposal=<id or none>");
+    expect(step1).toContain("copy the id forward unchanged");
+  });
+
   it("carries the full procedure and the hard rules", () => {
     const text = buildAgentSelfReviewRoutineDescription();
     for (const needle of [
