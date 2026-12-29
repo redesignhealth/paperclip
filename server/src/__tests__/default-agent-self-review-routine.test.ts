@@ -91,6 +91,8 @@ describe("agent self-review routine: pure parts", () => {
     expect(text).toMatch(/Never name a person or include an email address or phone number/);
     expect(text).toMatch(/still pending, propose nothing/);
     expect(text).toMatch(/proposal=<id>/);
+    expect(text).toMatch(/no previous run[^\n]{0,80}continue with step 3/i);
+    expect(text).toMatch(/still pending or was rejected, carry its id/);
     expect(text).toMatch(/refused \(422 or 409\), do not retry/);
     expect(text).not.toMatch(/how to reach you|personal contact/);
     expect(text).toMatch(/no directory_id|without[^\n]{0,40}directory_id/i);
