@@ -18,7 +18,7 @@ import {
 } from "../services/issue-creation-source.js";
 import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
 import { setIssueTitle } from "../services/issue-title.js";
-import { setIssueTitleSchema } from "@paperclipai/shared";
+import { setIssueTitleSchema, isAgentDeniedInteractionKind, containsReservedInteractiveName } from "@paperclipai/shared";
 import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
 import { createIssueReadTiming } from "../services/issue-read-timing.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
@@ -16776,6 +16776,23 @@ export function issueRoutes(
 
   router.post(
     "/issues/:id/interactions",
+    // Server-owned approval cards: agents may not create the reserved kind or
+    // use the reserved action namespace, even before schema validation.
+    (req, _res, next) => {
+      if (
+        req.actor.type === "agent" &&
+        (isAgentDeniedInteractionKind(req.body?.kind) ||
+          containsReservedInteractiveName(req.body))
+      ) {
+        next(
+          forbidden(
+            "Agents cannot create board proposal interactions or use reserved interaction identifiers",
+          ),
+        );
+        return;
+      }
+      next();
+    },
     validate(createIssueThreadInteractionSchema),
     async (req, res) => {
       const id = req.params.id as string;

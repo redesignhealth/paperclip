@@ -2897,3 +2897,4 @@ export {
   type MemoryHardeningFlags,
 } from "./memory-hardening.js";
 
+export * from "./reserved-interactive-namespace.js";
