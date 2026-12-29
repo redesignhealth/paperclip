@@ -412,7 +412,7 @@
       "additionalProperties": false,
       "properties": {
         "idempotencyKey": {
-          "description": "Reuse this key on retries.",
+          "description": "Optional. Reuse the same key only when retrying the identical call.",
           "maxLength": 240,
           "minLength": 1,
           "type": "string"
@@ -429,7 +429,6 @@
         }
       },
       "required": [
-        "idempotencyKey",
         "title",
         "onlyIfProvisional"
       ],
