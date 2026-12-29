@@ -136,6 +136,19 @@ describe("instruction working-copy extraction boundary", () => {
     expect(f.controller.instructionCopy).toBe(f.copy);
   });
 
+  it("points a managed bundle root at the copy so the whole folder ships with the entry file", async () => {
+    const f = fixture();
+    const config = await f.controller.prepare({ ...f.prepare,
+      runtimeConfig: { instructionsBundleMode: "managed", instructionsRootPath: "/canonical/instructions", instructionsFilePath: "/canonical/instructions/AGENTS.md" } });
+    expect(config).toMatchObject({ instructionsRootPath: "/workspace/copy", instructionsFilePath: "/workspace/copy/AGENTS.md" });
+  });
+
+  it("leaves the root unset for a single instructions file", async () => {
+    const f = fixture();
+    const config = await f.controller.prepare(f.prepare);
+    expect(config).not.toHaveProperty("instructionsRootPath");
+  });
+
   it("reads the current run row and receipt during stopped collection and warm checkpoints", async () => {
     const f = fixture();
     await f.controller.prepare(f.prepare);
