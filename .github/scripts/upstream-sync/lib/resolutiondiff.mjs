@@ -78,7 +78,7 @@ function treeDiff(cwd, from, to, { summarize, base }) {
   if (hunkPaths.length > 0) {
     diffText = git(cwd, ["--literal-pathspecs", ...attrPin(base), ...PIN, "diff", ...DIFF_FLAGS, from, to, "--", ...hunkPaths]).stdout;
   }
-  return { mechanical, diffText };
+  return { mechanical, diffText, hunkPaths };
 }
 
 /** Changed lines of a unified diff: only lines inside hunks, so `++i;` and `-- sql comment` still count. */
@@ -107,7 +107,8 @@ export function emptyDocument(base, head, merges) {
 /**
  * Build the document for `head` against `base`. Returns { document, digest, files, changed_lines, chars, ... }.
  * `collect` (optional array) receives one record per chain commit, oldest first, for the merge gate's check of the
- * mechanical lines (lib/mechanicalverify.mjs): { sha, parents, mechanical: [{ path, rule, status, blob, mode }] }.
+ * mechanical lines (lib/mechanicalverify.mjs): { sha, parents, mechanical: [{ path, rule, status, blob, mode }], hunk_paths }.
+ * `hunk_paths` (TECH-9833) are the other paths that commit changed against its comparison tree: OUR side's paths.
  * It does not change the document or the digest.
  */
 export function buildResolutionDiff(cwd, { head, base }, collect = null) {
@@ -133,11 +134,13 @@ export function buildResolutionDiff(cwd, { head, base }, collect = null) {
       out.push(`== commit ${sha} own ==`);
       from = parents.length === 1 ? gitOut(cwd, ["rev-parse", `${parents[0]}^{tree}`]) : emptyTree;
     }
-    const { mechanical, diffText } = treeDiff(cwd, from, tree, { summarize, base });
+    const { mechanical, diffText, hunkPaths } = treeDiff(cwd, from, tree, { summarize, base });
     collect?.push({
       sha,
       parents,
       mechanical: mechanical.map((m) => ({ path: m.path, rule: m.rule, status: m.status, blob: m.newBlob, mode: m.newMode })),
+      // Every other changed path of this commit's resolution (shown as hunks). Not part of the document or digest.
+      hunk_paths: hunkPaths,
     });
     for (const m of mechanical) {
       out.push(`mechanical ${m.rule} ${m.path} ${m.status === "D" ? "deleted" : m.newBlob}`);

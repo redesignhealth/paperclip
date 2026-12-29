@@ -95,10 +95,11 @@ const notSync = (head, reason) => ({ state: "not-sync", head, reason });
  * Returns { state: "not-sync", head, reason } or { state: "sync", head, base, merges, fix_commits, digest, empty,
  * within_limits, mechanical_ok, mechanical_reason? } (`mechanical_ok` false: a lockfile, migration, journal or snapshot
  * failed its check, or a generated file is present; see lib/mechanicalverify.mjs). Throws on any tool error: an error is never a "not sync" and never a digest.
+ * With `includePaths`, a sync result also carries `resolution_paths`.
  * `masterRef` / `upstreamRef` are full ref names in the scratch repository; `ensureUpstream()` (optional) is called
  * only once a chain with a merge is found, so an ordinary PR never pays for the upstream fetch.
  */
-export function judgeSync(cwd, { head, masterRef, upstreamRef, ensureUpstream = null }) {
+export function judgeSync(cwd, { head, masterRef, upstreamRef, ensureUpstream = null, includePaths = false }) {
   const headSha = revParse(cwd, head);
   if (!headSha || headSha !== head || !FULL_SHA.test(head)) throw new Error(`cannot resolve head ${head} to exactly that commit`);
   const master = revParse(cwd, masterRef);
@@ -137,10 +138,10 @@ export function judgeSync(cwd, { head, masterRef, upstreamRef, ensureUpstream = 
   }
 
   // The mechanical paths are verified in the same hardened scope, from the same objects (TECH-11383).
-  const { result, mechanical } = withHardenedGit(base, () => {
-    const collected = [];
-    const built = buildResolutionDiff(cwd, { head, base }, collected);
-    return { result: built, mechanical: verifyMechanical(cwd, collected) };
+  const { result, mechanical, collected } = withHardenedGit(base, () => {
+    const gathered = [];
+    const built = buildResolutionDiff(cwd, { head, base }, gathered);
+    return { result: built, mechanical: verifyMechanical(cwd, gathered), collected: gathered };
   });
   if (result.head !== head || result.base !== base || result.commits !== chain.length) {
     throw new Error("internal: the recomputed document does not describe the judged chain");
@@ -158,5 +159,8 @@ export function judgeSync(cwd, { head, masterRef, upstreamRef, ensureUpstream = 
     within_limits: result.within_limits,
     mechanical_ok: mechanical.ok,
     ...(mechanical.ok ? {} : { mechanical_reason: mechanical.reason }),
+    // TECH-9833, only when asked (the gate's own result is size-bound): the paths OUR side changed, outside the
+    // mechanical lines the gate verifies separately. Sorted and de-duplicated.
+    ...(includePaths ? { resolution_paths: [...new Set(collected.flatMap((c) => c.hunk_paths))].sort() } : {}),
   };
 }
